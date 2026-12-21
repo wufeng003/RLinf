@@ -26,6 +26,7 @@ The converted weights are written as fp32 ``model.safetensors`` while the emitte
 
 from __future__ import annotations
 
+import json
 import pathlib
 
 import numpy as np
@@ -41,6 +42,103 @@ from rlinf.utils.ckpt_convertor.openpi._core import (
 _SIGLIP_WIDTH = 1152
 _PALIGEMMA_WIDTH = 2048
 _ACTION_WIDTH = 1024
+
+
+def merge_jax_lora(params: dict, language_alpha: float, action_alphas: dict) -> None:
+    """Merge the Gemma attention and FFN adapters in a JAX parameter tree in place."""
+    layers = params["PaliGemma"]["llm"]["layers"]
+    for suffix in ("", "_1"):
+        for name in ("q_einsum", "kv_einsum", "attn_vec_einsum"):
+            group = layers["attn"][name + suffix]
+            if "lora_a" not in group and "lora_b" not in group:
+                continue
+            a, b = group.pop("lora_a"), group.pop("lora_b")
+            alpha = language_alpha if not suffix else action_alphas["attn"]
+            for i in range(group["w"].shape[0]):
+                # OpenPI's BTNH,NHD->BTD LoRA contracts the head axis in
+                # both einsums, so each head uses the sum of all B heads.
+                right = b[i].sum(axis=0) if name == "attn_vec_einsum" else b[i]
+                group["w"][i] += np.matmul(a[i], right) * (alpha / a.shape[-1])
+        mlp = layers["mlp" + suffix]
+        for name in ("gating_einsum", "linear"):
+            a_key, b_key = name + "_lora_a", name + "_lora_b"
+            if a_key not in mlp and b_key not in mlp:
+                continue
+            a, b = mlp.pop(a_key), mlp.pop(b_key)
+            alpha = language_alpha if not suffix else action_alphas["ffn"]
+            for i in range(mlp[name].shape[0]):
+                mlp[name][i] += np.matmul(a[i], b[i]) * (alpha / a.shape[-1])
+
+
+def _extract_native_lora(
+    layers: dict, language_alpha: float, alphas: dict
+) -> tuple[dict, dict]:
+    """Move both experts' stacked JAX factors into native RLinf state-dict entries."""
+    weights = {}
+    config = {}
+    depth = layers["attn"]["q_einsum"]["w"].shape[0]
+    for expert, suffix in enumerate(("", "_1")):
+
+        def extract(group, name, kind):
+            prefix = "" if name == "w" else name + "_"
+            a, b = (group.pop(prefix + "lora_" + side) for side in "ab")
+            shape = group[name].shape
+            rank = a.shape[-1]
+            if (
+                a.shape != (*shape[:-1], rank)
+                or b.shape != (*shape[:-2], rank, shape[-1])
+                or shape[0] != depth
+            ):
+                raise ValueError(
+                    f"Invalid LoRA shapes {a.shape}, {b.shape} for {shape}"
+                )
+            alpha = language_alpha if expert == 0 else alphas[kind]
+            key = "language_rank" if expert == 0 else f"action_expert_{kind}_rank"
+            if config.setdefault(key, rank) != rank:
+                raise ValueError(f"Inconsistent {key}: {config[key]} and {rank}")
+            if expert:
+                config[f"action_expert_{kind}_alpha"] = alpha
+            return a, b, alpha / rank
+
+        for name, targets in (
+            ("q_einsum", ("q",)),
+            ("kv_einsum", ("k", "v")),
+            ("attn_vec_einsum", ("o",)),
+        ):
+            a, b, scale = extract(layers["attn"][name + suffix], "w", "attn")
+            for i in range(depth):
+                for j, target in enumerate(targets):
+                    path = f"llm.layers.{i}.attn.{target}_proj.{expert}."
+                    idx = (i, j) if len(targets) == 2 else i
+                    weights[path + "lora_a"] = torch.from_numpy(a[idx])
+                    weights[path + "lora_b"] = torch.from_numpy(b[idx])
+                    weights[path + "lora_scale"] = torch.tensor(
+                        scale, dtype=torch.float32
+                    )
+        for name, target in (("gating_einsum", "w_gating"), ("linear", "w_linear")):
+            a, b, scale = extract(layers["mlp" + suffix], name, "ffn")
+            for i in range(depth):
+                path = f"llm.layers.{i}.mlps.{expert}."
+                weights[path + target + "_lora_a"] = torch.from_numpy(a[i])
+                weights[path + target + "_lora_b"] = torch.from_numpy(b[i])
+                weights[path + "lora_scale"] = torch.tensor(scale, dtype=torch.float32)
+    rank = config.pop("language_rank")
+    if rank not in (16, 32):
+        raise ValueError(f"Expected native language rank 16 or 32, got {rank}")
+    config["paligemma_variant"] = "gemma_2b_lora" if rank == 16 else "gemma_2b_lora_32"
+    config["action_expert_variant"] = "gemma_300m_lora"
+    return weights, config
+
+
+def _lora_paths(tree: dict, prefix: str = "") -> list[str]:
+    paths = []
+    for key, value in tree.items():
+        path = f"{prefix}/{key}"
+        if isinstance(value, dict):
+            paths.extend(_lora_paths(value, path))
+        elif "lora_" in key:
+            paths.append(path)
+    return paths
 
 
 def _unwrap_value_leaves(tree):
@@ -299,6 +397,9 @@ def convert(
     action_expert_variant: str = "gemma_300m",
     pcd: bool = False,
     dtype: str = "bfloat16",
+    merge_lora: bool = False,
+    keep_lora: bool = False,
+    language_lora_alpha: float = 16.0,
 ) -> pathlib.Path:
     """Convert a JAX checkpoint dir to an OpenPI checkpoint.
 
@@ -310,8 +411,36 @@ def convert(
     output_model = pathlib.Path(output_model)
     params = _load_jax_params(input_model)
 
+    adapters = _lora_paths(params)
+    if keep_lora and (merge_lora or not adapters):
+        raise ValueError(
+            "--keep-lora requires a LoRA checkpoint and excludes --merge-lora"
+        )
+    native, native_config = {}, {}
+    if adapters and not (merge_lora or keep_lora):
+        raise ValueError(
+            "Checkpoint contains LoRA weights; specify --merge-lora or --keep-lora"
+        )
+    if adapters:
+        alpha_path = pathlib.Path(input_model) / "assets/action_expert_alphas.json"
+        if not alpha_path.is_file():
+            raise ValueError(
+                f"Action expert LoRA alpha metadata is required: {alpha_path}"
+            )
+        alphas = json.loads(alpha_path.read_text())
+        if keep_lora:
+            native, native_config = _extract_native_lora(
+                params["PaliGemma"]["llm"]["layers"], language_lora_alpha, alphas
+            )
+        else:
+            merge_jax_lora(params, language_lora_alpha, alphas)
+        remaining = _lora_paths(params)
+        if remaining:
+            raise ValueError(f"Unmerged LoRA weights: {remaining}")
+
     merged: dict[str, torch.Tensor] = {}
     for part in (
+        native,
         convert_siglip(params),
         convert_llm(params, pi05),
         convert_projections(params, pi05),
@@ -330,6 +459,7 @@ def convert(
             "pi05": pi05,
             "pcd": pcd,
             "dtype": dtype,
+            **native_config,
         },
         output_model,
     )
@@ -357,6 +487,23 @@ def add_arguments(parser) -> None:
     parser.add_argument("--max-token-len", type=int, default=200)
     parser.add_argument("--paligemma-variant", default="gemma_2b")
     parser.add_argument("--action-expert-variant", default="gemma_300m")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--keep-lora",
+        action="store_true",
+        help="retain both Gemma experts' native LoRA factors",
+    )
+    mode.add_argument(
+        "--merge-lora",
+        action="store_true",
+        help="merge Gemma LoRA adapters; action alphas are read from checkpoint assets",
+    )
+    parser.add_argument(
+        "--language-lora-alpha",
+        type=float,
+        default=16.0,
+        help="language attention and FFN LoRA alpha (default: 16)",
+    )
 
 
 def run(args) -> None:
@@ -372,4 +519,7 @@ def run(args) -> None:
         max_token_len=args.max_token_len,
         paligemma_variant=args.paligemma_variant,
         action_expert_variant=args.action_expert_variant,
+        merge_lora=args.merge_lora,
+        keep_lora=args.keep_lora,
+        language_lora_alpha=args.language_lora_alpha,
     )
