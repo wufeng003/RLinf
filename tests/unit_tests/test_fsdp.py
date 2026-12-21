@@ -96,6 +96,51 @@ def single_rank_env(monkeypatch):
             dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("weights_only", [True, False])
+def test_vla_sft_checkpoint_contents(
+    single_rank_env, tmp_path, monkeypatch, weights_only
+):
+    from unittest.mock import Mock
+
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    dist.init_process_group("gloo")
+    platform = Mock()
+    platform.is_available.return_value = False
+    monkeypatch.setattr(Worker, "torch_platform", platform)
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"save_weights_only": weights_only},
+            "actor": {"fsdp_config": {"strategy": "fsdp"}},
+        }
+    )
+    worker._cfg = worker.cfg.actor
+    worker._rank, worker._world_size = 0, 1
+    worker._strategy = FSDPStrategyBase.create(worker._cfg, world_size=1)
+    worker.is_weight_offloaded = worker.is_optimizer_offloaded = False
+    worker.model = nn.Linear(3, 2)
+    worker.optimizer = torch.optim.AdamW(worker.model.parameters())
+    worker.lr_scheduler = torch.optim.lr_scheduler.StepLR(worker.optimizer, 1)
+    worker.data_loader = StatefulDataLoader(torch.arange(8), batch_size=2)
+    worker._data_epoch = 0
+    worker.save_checkpoint(str(tmp_path), step=1)
+
+    weights = tmp_path / "model_state_dict" / "full_weights.pt"
+    torch.testing.assert_close(
+        torch.load(weights, weights_only=True), worker.model.state_dict()
+    )
+    if weights_only:
+        assert [p for p in tmp_path.rglob("*") if p.is_file()] == [weights]
+    else:
+        assert (tmp_path / "dcp_checkpoint" / ".metadata").is_file()
+        assert (tmp_path / "data.pt").is_file()
+        assert (tmp_path / "rng.pt").is_file()
+
+
 def group_timeout(group: dist.ProcessGroup) -> timedelta:
     """Read the watchdog timeout a process group was created with.
 

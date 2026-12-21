@@ -50,9 +50,29 @@ from rlinf.utils.metric_utils import (
     compute_rollout_metrics,
     compute_staleness_metrics,
 )
+from rlinf.utils.runner_utils import check_progress
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+@pytest.mark.parametrize(
+    ("start", "interval", "expected"),
+    [
+        (0, 5, [5, 10, 15, 20]),
+        (10, 5, [10, 15, 20]),
+        (7, 5, [7, 12, 17, 20]),
+        (21, 5, []),
+        (10, -1, []),
+    ],
+)
+def test_checkpoint_start_step(start, interval, expected):
+    saves = [
+        step
+        for step in range(1, 21)
+        if check_progress(step, 20, -1, interval, 1.0, save_start_step=start)[1]
+    ]
+    assert saves == expected
 
 
 @pytest.mark.parametrize("left_pad", [False, True])

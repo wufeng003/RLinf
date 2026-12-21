@@ -16,6 +16,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from logging import Logger
+from pathlib import Path
 from typing import TYPE_CHECKING, ContextManager, Optional, Union
 
 import torch
@@ -247,23 +248,27 @@ class FSDPStrategyBase(ABC):
         torch.distributed.barrier()
 
         if save_full_model_weights:
-            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            sd_save_path = os.path.join(save_path, "model_state_dict")
-            model_state_dict = get_model_state_dict(model=model, options=opts)
-            if torch.distributed.get_rank() == 0:
-                os.makedirs(sd_save_path, exist_ok=True)
-                # npu requires a specific model parameter save
+            cls.save_full_weights(model, save_path)
+
+    @classmethod
+    def save_full_weights(cls, model: Union[FSDP, FSDPModule], save_path: str) -> None:
+        """Gather weights on all ranks and publish the completed file on rank zero."""
+        opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        model_state_dict = get_model_state_dict(model=model, options=opts)
+        if torch.distributed.get_rank() == 0:
+            target = Path(save_path) / "model_state_dict" / "full_weights.pt"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_suffix(".pt.tmp")
+            try:
                 if Worker.torch_device_type == "npu":
-                    cls.save_npu_weight(
-                        model_state_dict, os.path.join(sd_save_path, "full_weights.pt")
-                    )
-
+                    cls.save_npu_weight(model_state_dict, str(temp))
                 else:
-                    torch.save(
-                        model_state_dict, os.path.join(sd_save_path, "full_weights.pt")
-                    )
+                    torch.save(model_state_dict, temp)
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
 
-            torch.distributed.barrier()
+        torch.distributed.barrier()
 
     @classmethod
     def load_checkpoint(

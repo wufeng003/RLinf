@@ -31,6 +31,8 @@ runner:
   max_steps: 80000
   val_check_interval: -1
   save_interval: 40000
+  save_start_step: 0  # A positive step anchors the periodic save schedule.
+  save_weights_only: false  # Set true to export only full_weights.pt.
 
 data:
   train_data_paths: ${oc.env:HOME}/datasets/lerobot/local/isaaclab_bar_100

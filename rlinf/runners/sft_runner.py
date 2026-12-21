@@ -101,6 +101,7 @@ class SFTRunner:
                     self.cfg.runner.save_interval,
                     1.0,
                     run_time_exceeded=False,
+                    save_start_step=self.cfg.runner.get("save_start_step", 0),
                 )
 
                 if save_model:

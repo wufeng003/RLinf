@@ -112,6 +112,9 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         return loss, step_metrics
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        if self.cfg.runner.get("save_weights_only", False):
+            self._strategy.save_full_weights(self.model, save_path)
+            return
         super().save_checkpoint(save_path, step)
         self._save_data_checkpoint(save_path)
 
