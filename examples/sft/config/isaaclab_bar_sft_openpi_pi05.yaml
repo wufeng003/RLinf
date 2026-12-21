@@ -33,6 +33,7 @@ runner:
   save_interval: 40000
   save_start_step: 0  # A positive step anchors the periodic save schedule.
   save_weights_only: false  # Set true to export only full_weights.pt.
+  save_frozen_bf16: true  # Weights-only exports follow Bar RTC precision for frozen Gemma weights.
 
 data:
   train_data_paths: ${oc.env:HOME}/datasets/lerobot/local/isaaclab_bar_100

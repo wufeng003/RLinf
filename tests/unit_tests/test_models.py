@@ -139,6 +139,37 @@ def test_openpi_native_lora_trainable_parameters(only_adapters):
     assert block.attn.q_proj[1].lora_a.requires_grad
 
 
+@pytest.mark.parametrize("only_adapters", [False, True])
+def test_openpi_frozen_bf16_export_matches_inference(only_adapters):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    config = Pi0Config(
+        pi05=True,
+        paligemma_variant="gemma_2b_lora",
+        action_expert_variant="gemma_300m_lora",
+        train_lora_only=only_adapters,
+    )
+    with torch.device("meta"):
+        model = Pi0(config)
+    block = model.llm.layers[0]
+    block.attn.q_proj[0].weight.requires_grad_(True)
+    block.attn.q_proj[1].lora_a.requires_grad_(False)
+    names = model.frozen_bf16_export_names()
+    assert "llm.layers.0.attn.q_proj.1.weight" in names
+    assert "llm.layers.0.attn.q_proj.0.weight" not in names
+    assert "llm.layers.0.attn.q_proj.1.lora_a" not in names
+    model.to_bfloat16_for_selected_params("bfloat16")
+    for name, param in model.named_parameters():
+        expected = (
+            name.startswith("llm.")
+            and "lora_" not in name
+            and not param.requires_grad
+            and param.dtype == torch.bfloat16
+        )
+        assert (name in names) == expected, name
+
+
 @pytest.mark.parametrize(
     "options, message",
     [

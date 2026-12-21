@@ -26,8 +26,19 @@ from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 
 
 class FSDPVlaSftWorker(FSDPSftWorker):
+    _bf16_export_names: frozenset[str] = frozenset()
+
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
+
+    def model_provider_func(self) -> torch.nn.Module:
+        """Capture original parameter names and freeze flags before FSDP wrapping."""
+        model = super().model_provider_func()
+        if self.cfg.runner.get("save_weights_only", False) and self.cfg.runner.get(
+            "save_frozen_bf16", False
+        ):
+            self._bf16_export_names = model.frozen_bf16_export_names()
+        return model
 
     def init_worker(self):
         # SFT forwards draw augmentation, noise and time from the global RNGs;
@@ -113,7 +124,9 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         if self.cfg.runner.get("save_weights_only", False):
-            self._strategy.save_full_weights(self.model, save_path)
+            self._strategy.save_full_weights(
+                self.model, save_path, bf16_param_names=self._bf16_export_names
+            )
             return
         super().save_checkpoint(save_path, step)
         self._save_data_checkpoint(save_path)

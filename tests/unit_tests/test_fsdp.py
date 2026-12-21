@@ -141,6 +141,26 @@ def test_vla_sft_checkpoint_contents(
         assert (tmp_path / "rng.pt").is_file()
 
 
+def test_bf16_weight_export_keeps_live_parameters(single_rank_env, tmp_path):
+    from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
+
+    dist.init_process_group("gloo")
+    model = nn.Linear(3, 2)
+    model.weight.requires_grad_(False)
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    FSDPStrategyBase.save_full_weights(
+        model, str(tmp_path), bf16_param_names={"weight"}
+    )
+    saved = torch.load(
+        tmp_path / "model_state_dict" / "full_weights.pt", weights_only=True
+    )
+    torch.testing.assert_close(
+        saved["weight"], before["weight"].bfloat16(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(saved["bias"], before["bias"], rtol=0, atol=0)
+    torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
+
+
 def group_timeout(group: dist.ProcessGroup) -> timedelta:
     """Read the watchdog timeout a process group was created with.
 

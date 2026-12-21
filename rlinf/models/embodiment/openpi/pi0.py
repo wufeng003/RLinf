@@ -519,6 +519,32 @@ class Pi0(model.BaseModel):
         """Project action-expert hidden states to a velocity prediction v_t."""
         return self.action_out_proj(suffix_out_act.to(dtype=torch.float32))
 
+    # OpenPI's FP32 exceptions mapped to RLinf parameter names.
+    #   patch_embedding.weight/bias  -> img.stem.weight/bias
+    #   position_embedding.weight    -> img.pos_embedding
+    #   input_layernorm              -> pre_attention_norms
+    #   post_attention_layernorm     -> pre_ffw_norms
+    #   model.norm                   -> final_norms (language model and action expert)
+    _FP32_INFERENCE_PARAMS = (
+        "img.stem.weight",
+        "img.stem.bias",
+        "img.pos_embedding",
+        "pre_attention_norms",
+        "pre_ffw_norms",
+        "final_norms",
+    )
+
+    def frozen_bf16_export_names(self) -> frozenset[str]:
+        """Select frozen Gemma base weights that BF16 inference will cast."""
+        return frozenset(
+            name
+            for name, param in self.llm.named_parameters(prefix="llm")
+            if not param.requires_grad
+            and param.dtype == torch.float32
+            and "lora_" not in name
+            and not any(key in name for key in self._FP32_INFERENCE_PARAMS)
+        )
+
     def to_bfloat16_for_selected_params(self, precision: str = "bfloat16") -> None:
         """OpenPI ``PaliGemmaWithExpertModel.to_bfloat16_for_selected_params``.
 
@@ -540,29 +566,12 @@ class Pi0(model.BaseModel):
         else:
             raise ValueError(f"Invalid precision: {precision}")
 
-        # 1:1 with OpenPI's substring list. Names come from
-        # ``openpi_pytorch_to_openpi``:
-        #   patch_embedding.weight/bias  -> img.stem.weight/bias
-        #   position_embedding.weight    -> img.pos_embedding
-        #   input_layernorm              -> pre_attention_norms
-        #   post_attention_layernorm     -> pre_ffw_norms
-        #   model.norm                   -> final_norms
-        #     (language_model.norm + gemma_expert.model.norm)
-        params_to_keep_float32 = [
-            "img.stem.weight",
-            "img.stem.bias",
-            "img.pos_embedding",
-            "pre_attention_norms",
-            "pre_ffw_norms",
-            "final_norms",
-        ]
-
         # OpenPI iterates paligemma_with_expert.named_parameters(); llm + img
         # are that module. Do not scan action/value heads.
         for name, param in self.named_parameters():
             if not (name.startswith("llm.") or name.startswith("img.")):
                 continue
-            if any(selector in name for selector in params_to_keep_float32):
+            if any(selector in name for selector in self._FP32_INFERENCE_PARAMS):
                 param.data = param.data.to(dtype=torch.float32)
 
     def sample_actions(

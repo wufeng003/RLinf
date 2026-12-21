@@ -251,11 +251,20 @@ class FSDPStrategyBase(ABC):
             cls.save_full_weights(model, save_path)
 
     @classmethod
-    def save_full_weights(cls, model: Union[FSDP, FSDPModule], save_path: str) -> None:
+    def save_full_weights(
+        cls,
+        model: Union[FSDP, FSDPModule],
+        save_path: str,
+        *,
+        bf16_param_names: Iterable[str] = (),
+    ) -> None:
         """Gather weights on all ranks and publish the completed file on rank zero."""
         opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
         model_state_dict = get_model_state_dict(model=model, options=opts)
         if torch.distributed.get_rank() == 0:
+            # Replace entries in the CPU export only. State tensors may alias live weights.
+            for name in bf16_param_names:
+                model_state_dict[name] = model_state_dict[name].bfloat16()
             target = Path(save_path) / "model_state_dict" / "full_weights.pt"
             target.parent.mkdir(parents=True, exist_ok=True)
             temp = target.with_suffix(".pt.tmp")
