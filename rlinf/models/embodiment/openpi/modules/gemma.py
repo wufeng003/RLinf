@@ -57,7 +57,14 @@ class Config:
     lora_configs: dict[str, lora.LoRAConfig] = dataclasses.field(default_factory=dict)
 
 
-Variant = Literal["dummy", "gemma_300m", "gemma_300m_lora", "gemma_2b", "gemma_2b_lora"]
+Variant = Literal[
+    "dummy",
+    "gemma_300m",
+    "gemma_300m_lora",
+    "gemma_2b",
+    "gemma_2b_lora",
+    "gemma_2b_lora_32",
+]
 
 
 def get_config(variant: Variant) -> Config:
@@ -232,42 +239,29 @@ class Attention(nn.Module):
         self.o_proj = nn.ModuleList()
 
         for config in configs:
-            lora_cfg = config.lora_configs.get("attn")
-            # TODO: add lora attn support
-            if lora_cfg is not None:
-                raise NotImplementedError
             if config.num_kv_heads == config.num_heads:
-                # Combined QKV projection
-                self.q_proj.append(
-                    nn.Linear(
-                        config.width, 3 * config.num_heads * config.head_dim, bias=False
-                    )
-                )
-                self.k_proj.append(None)  # handled by q_proj
+                # Q, K and V occupy consecutive groups of heads.
+                self.q_proj.append(self._projection(config, 3 * config.num_heads))
+                self.k_proj.append(None)
                 self.v_proj.append(None)
             else:
-                self.q_proj.append(
-                    nn.Linear(
-                        config.width, config.num_heads * config.head_dim, bias=False
-                    )
-                )
-                self.k_proj.append(
-                    nn.Linear(
-                        config.width, config.num_kv_heads * config.head_dim, bias=False
-                    )
-                )
-                self.v_proj.append(
-                    nn.Linear(
-                        config.width, config.num_kv_heads * config.head_dim, bias=False
-                    )
-                )
+                self.q_proj.append(self._projection(config, config.num_heads))
+                self.k_proj.append(self._projection(config, config.num_kv_heads))
+                self.v_proj.append(self._projection(config, config.num_kv_heads))
+            self.o_proj.append(self._projection(config, config.num_heads, output=True))
 
-            self.o_proj.append(
-                nn.Linear(config.num_heads * config.head_dim, config.width, bias=False)
-            )
-
-        # Initialize weights
         self._init_weights()
+
+    @staticmethod
+    def _projection(config: Config, heads: int, *, output: bool = False) -> nn.Linear:
+        adapter = config.lora_configs.get("attn")
+        if adapter is not None:
+            return lora.AttentionProjection(
+                config.width, heads, config.head_dim, adapter, output=output
+            )
+        if output:
+            return nn.Linear(heads * config.head_dim, config.width, bias=False)
+        return nn.Linear(config.width, heads * config.head_dim, bias=False)
 
     def _init_weights(self):
         for i, config in enumerate(self.expert_configs):
@@ -486,12 +480,13 @@ class Block(nn.Module):
         for config in configs:
             lora_cfg = config.lora_configs.get("ffn")
             if lora_cfg is not None:
-                if pytorch_numerics:
-                    raise ValueError(
-                        "OpenPI PyTorch numerics currently requires a non-LoRA model"
-                    )
                 self.mlps.append(
-                    LoRAFeedForward(config.width, config.mlp_dim, lora_cfg)
+                    LoRAFeedForward(
+                        config.width,
+                        config.mlp_dim,
+                        lora_cfg,
+                        pytorch_numerics=pytorch_numerics,
+                    )
                 )
             else:
                 self.mlps.append(

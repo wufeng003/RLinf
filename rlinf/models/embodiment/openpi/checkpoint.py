@@ -53,9 +53,19 @@ _OLD_OPENPI_PREFIX = "paligemma_with_expert."
 _OLD_WRAPPER_MODEL_PREFIX = "model."
 
 
-def _missing_pi0_keys(missing_keys) -> list[str]:
-    """Return missing keys that belong to the Pi0 backbone, not extra heads."""
-    return [key for key in missing_keys if key.startswith(_BARE_PI0_PREFIXES)]
+def _is_native_lora_key(key: str) -> bool:
+    return key.startswith("llm.") and "lora_" in key.rsplit(".", 1)[-1]
+
+
+def _missing_pi0_keys(missing_keys, state_dict: dict) -> list[str]:
+    """Allow fresh adapters on a base checkpoint, never a partial LoRA restore."""
+    has_adapters = any(_is_native_lora_key(key) for key in state_dict)
+    return [
+        key
+        for key in missing_keys
+        if key.startswith(_BARE_PI0_PREFIXES)
+        and (has_adapters or not _is_native_lora_key(key))
+    ]
 
 
 def resolve_model_safetensors(model_path: Any) -> pathlib.Path | None:
@@ -171,7 +181,13 @@ def load_full_weights(model, weights_path, *, expect_rlt: bool) -> None:
             "This usually means the checkpoint is still in the legacy official "
             "OpenPI PyTorch key layout."
         )
-    missing_pi0 = _missing_pi0_keys(missing)
+    unused_adapters = [key for key in unexpected if _is_native_lora_key(key)]
+    if unused_adapters:
+        raise RuntimeError(
+            f"Unexpected native LoRA weights in {weights_path}: {unused_adapters[:8]}. "
+            "Check the configured Gemma variants."
+        )
+    missing_pi0 = _missing_pi0_keys(missing, state_dict)
     if missing_pi0:
         raise RuntimeError(
             f"Pi0 tensors missing from {weights_path}: {missing_pi0[:8]}"
@@ -266,7 +282,7 @@ def load_base_safetensors(model, safetensors_path) -> None:
         raise RuntimeError(
             f"Unexpected keys loading {safetensors_path}: {unexpected[:8]}"
         )
-    missing_pi0 = _missing_pi0_keys(incompatible.missing_keys)
+    missing_pi0 = _missing_pi0_keys(incompatible.missing_keys, state_dict)
     if missing_pi0:
         raise RuntimeError(
             f"Pi0 tensors missing from {safetensors_path}: {missing_pi0[:8]}"

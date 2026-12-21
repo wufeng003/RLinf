@@ -22,8 +22,7 @@ import re
 
 import torch
 import torch.nn as nn
-
-from .utils import gelu_glu
+import torch.nn.functional as F
 
 
 @dataclasses.dataclass
@@ -136,6 +135,51 @@ class Einsum(nn.Module):
         return result
 
 
+class AttentionProjection(nn.Linear):
+    """Keep the base linear weight layout and use OpenPI's per-head adapters."""
+
+    def __init__(
+        self,
+        width: int,
+        heads: int,
+        head_dim: int,
+        lora_config: LoRAConfig,
+        *,
+        output: bool,
+    ):
+        if output:
+            super().__init__(heads * head_dim, width, bias=False)
+            in_dim, out_dim = head_dim, width
+        else:
+            super().__init__(width, heads * head_dim, bias=False)
+            in_dim, out_dim = width, head_dim
+        self.output = output
+        self.heads = heads
+        self.head_dim = head_dim
+        self.register_buffer(
+            "lora_scale", torch.tensor(lora_config.scaling_value, dtype=torch.float32)
+        )
+        self.lora_a = nn.Parameter(torch.empty(heads, in_dim, lora_config.rank))
+        self.lora_b = nn.Parameter(torch.empty(heads, lora_config.rank, out_dim))
+        nn.init.normal_(self.lora_a, std=0.01)
+        nn.init.normal_(self.lora_b, std=0.01)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Add the adapter update in the input dtype."""
+        base = F.linear(x, self.weight.to(x.dtype))
+        a = self.lora_a.to(x.dtype)
+        b = self.lora_b.to(x.dtype)
+        if self.output:
+            # OpenPI's BTNH,NHD->BTD contracts the head index in both steps.
+            heads = x.unflatten(-1, (self.heads, self.head_dim))
+            hidden = torch.einsum("btnh,nhl->btl", heads, a)
+            update = torch.einsum("btl,nld->btd", hidden, b)
+        else:
+            hidden = torch.einsum("btd,ndl->btnl", x, a)
+            update = torch.einsum("btnl,nlh->btnh", hidden, b).flatten(-2)
+        return base + update * self.lora_scale
+
+
 class FeedForward(nn.Module):
     """FeedForward module with optional LoRA support.
 
@@ -147,8 +191,11 @@ class FeedForward(nn.Module):
         features: int,
         hidden_dim: int,
         lora_config: LoRAConfig | None = None,
+        *,
+        pytorch_numerics: bool = False,
     ):
         super().__init__()
+        self.pytorch_numerics = pytorch_numerics
         self.features = features
         self.hidden_dim = hidden_dim
         self.lora_config = lora_config
@@ -165,14 +212,20 @@ class FeedForward(nn.Module):
 
         # LoRA parameters for gating
         if lora_config is not None:
+            self.register_buffer(
+                "lora_scale",
+                torch.tensor(lora_config.scaling_value, dtype=torch.float32),
+            )
             rank = lora_config.rank
             # LoRA for w_gating[0] and w_gating[1] separately
             self.w_gating_lora_a = nn.Parameter(torch.empty(2, features, rank))
-            self.w_gating_lora_b = nn.Parameter(torch.zeros(2, rank, hidden_dim))
+            self.w_gating_lora_b = nn.Parameter(torch.empty(2, rank, hidden_dim))
             self.w_linear_lora_a = nn.Parameter(torch.empty(hidden_dim, rank))
-            self.w_linear_lora_b = nn.Parameter(torch.zeros(rank, features))
+            self.w_linear_lora_b = nn.Parameter(torch.empty(rank, features))
             nn.init.normal_(self.w_gating_lora_a, std=0.01)
+            nn.init.normal_(self.w_gating_lora_b, std=0.01)
             nn.init.normal_(self.w_linear_lora_a, std=0.01)
+            nn.init.normal_(self.w_linear_lora_b, std=0.01)
         else:
             self.w_gating_lora_a = None
             self.w_gating_lora_b = None
@@ -181,36 +234,22 @@ class FeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass with gating and optional LoRA."""
-        # Gate
-        ff_gate = self._dot(x, self.w_gating[0], 0)
-
-        # FF1
-        ff1 = self._dot(x, self.w_gating[1], 1)
-        activations = gelu_glu(ff_gate, ff1)
-
-        # Output
-        outputs = self._dot(activations, self.w_linear, -1)
-        return outputs
+        gate = self._dot(x, self.w_gating[0], 0)
+        value = self._dot(x, self.w_gating[1], 1)
+        # Flax nn.gelu and OpenPI PyTorch both use the tanh approximation.
+        activations = F.gelu(gate, approximate="tanh") * value
+        return self._dot(activations, self.w_linear, -1)
 
     def _dot(self, x: torch.Tensor, w: torch.Tensor, index: int) -> torch.Tensor:
-        """Dot product with optional LoRA."""
-        base = torch.matmul(x, w.to(x.dtype))
-        if self.lora_config is not None:
-            scaling = self.lora_config.scaling_value
-            if index == 0:
-                lora = torch.matmul(
-                    torch.matmul(x, self.w_gating_lora_a[0].to(x.dtype)),
-                    self.w_gating_lora_b[0].to(x.dtype),
-                )
-            elif index == 1:
-                lora = torch.matmul(
-                    torch.matmul(x, self.w_gating_lora_a[1].to(x.dtype)),
-                    self.w_gating_lora_b[1].to(x.dtype),
-                )
-            else:  # linear output
-                lora = torch.matmul(
-                    torch.matmul(x, self.w_linear_lora_a.to(x.dtype)),
-                    self.w_linear_lora_b.to(x.dtype),
-                )
-            base = base + lora * scaling
-        return base
+        if self.pytorch_numerics:
+            base = F.linear(x, w.T.contiguous().to(x.dtype))
+        else:
+            base = torch.matmul(x, w.to(x.dtype))
+        if self.lora_config is None:
+            return base
+        if index == -1:
+            a, b = self.w_linear_lora_a, self.w_linear_lora_b
+        else:
+            a, b = self.w_gating_lora_a[index], self.w_gating_lora_b[index]
+        update = (x @ a.to(x.dtype)) @ b.to(x.dtype)
+        return base + update * self.lora_scale

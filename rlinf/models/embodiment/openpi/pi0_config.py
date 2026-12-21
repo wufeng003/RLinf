@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import torch
 
@@ -45,11 +46,62 @@ class Pi0Config:
     short_memory_temporal_layers: tuple[int, ...] = (3, 7, 11, 15)
     short_memory_drop_history_layer: int = 15
 
+    action_expert_attn_rank: int | None = None
+    action_expert_ffn_rank: int | None = None
+    action_expert_attn_alpha: float | None = None
+    action_expert_ffn_alpha: float | None = None
+    action_expert_alpha_follows_rank: bool = False
+    train_lora_only: bool = False
+
+    @property
+    def uses_native_lora(self) -> bool:
+        """Whether either Gemma expert has native adapters."""
+        return "lora" in self.paligemma_variant or "lora" in self.action_expert_variant
+
     def __post_init__(self):
+        if self.train_lora_only and not self.uses_native_lora:
+            raise ValueError("train_lora_only=True requires a LoRA Gemma variant")
+        ranks = (self.action_expert_attn_rank, self.action_expert_ffn_rank)
+        alphas = (self.action_expert_attn_alpha, self.action_expert_ffn_alpha)
+        if self.action_expert_alpha_follows_rank or any(
+            v is not None for v in ranks + alphas
+        ):
+            if "lora" not in self.action_expert_variant:
+                raise ValueError(
+                    "Action expert rank/alpha options require a LoRA action expert, "
+                    f"got {self.action_expert_variant!r}"
+                )
+        if self.action_expert_alpha_follows_rank and any(v is not None for v in alphas):
+            raise ValueError(f"Automatic alpha conflicts with manual alphas {alphas}")
+        for rank in ranks:
+            if rank is not None and (type(rank) is not int or rank <= 0):
+                raise ValueError(f"Expected a positive integer LoRA rank, got {rank!r}")
+        for alpha in alphas:
+            if alpha is not None and (not math.isfinite(alpha) or alpha <= 0):
+                raise ValueError(
+                    f"Expected a finite positive LoRA alpha, got {alpha!r}"
+                )
         if self.pi05 and self.max_token_len == 48:
             object.__setattr__(self, "max_token_len", 200)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+
+    def get_action_expert_config(self) -> gemma.Config:
+        """Resolve attention and FFN overrides independently, as in JAX OpenPI."""
+        expert = gemma.get_config(self.action_expert_variant)
+        for key, rank, alpha in (
+            ("attn", self.action_expert_attn_rank, self.action_expert_attn_alpha),
+            ("ffn", self.action_expert_ffn_rank, self.action_expert_ffn_alpha),
+        ):
+            if key in expert.lora_configs:
+                adapter = expert.lora_configs[key]
+                rank = adapter.rank if rank is None else rank
+                if self.action_expert_alpha_follows_rank:
+                    alpha = float(rank)
+                expert.lora_configs[key] = dataclasses.replace(
+                    adapter, rank=rank, alpha=adapter.alpha if alpha is None else alpha
+                )
+        return expert
 
     def fake_obs(self, batch_size: int = 1) -> model.Observation:
         image = torch.ones(batch_size, *model.IMAGE_RESOLUTION, 3)

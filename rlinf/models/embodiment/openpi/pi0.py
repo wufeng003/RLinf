@@ -21,6 +21,7 @@ subclasses (eval / RL / DAgger / DSRL) inherit this module.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -110,7 +111,7 @@ class Pi0(model.BaseModel):
         self._config = config
 
         paligemma_config = gemma.get_config(config.paligemma_variant)
-        action_expert_config = gemma.get_config(config.action_expert_variant)
+        action_expert_config = config.get_action_expert_config()
 
         # Gemma LLM with dual experts
         # Expert 0 (PaliGemma) uses regular RMSNorm; Expert 1 (Action Expert) may use adaRMS
@@ -169,6 +170,8 @@ class Pi0(model.BaseModel):
             )
 
         self._init_weights()
+        if config.uses_native_lora:
+            self._freeze_native_lora_base(config.train_lora_only)
         self._init_rlinf_runtime(
             num_steps=num_steps,
             action_env_dim=action_env_dim,
@@ -895,6 +898,30 @@ class Pi0(model.BaseModel):
             "rlt_loss": rlt_loss,
         }
 
+    def _expert_modules(self, index: int) -> Iterator[nn.Module]:
+        if index == 0:
+            yield self.llm.embedder
+        for block in self.llm.layers:
+            yield block.pre_attention_norms[index]
+            yield block.pre_ffw_norms[index]
+            yield block.mlps[index]
+            attn = block.attn
+            for projections in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
+                if projections[index] is not None:
+                    yield projections[index]
+        yield self.llm.final_norms[index]
+
+    def _freeze_native_lora_base(self, train_lora_only: bool) -> None:
+        # OpenPI freezes only adapted Gemma branches. SigLIP and the action
+        # and time projections keep training unless explicitly excluded.
+        if train_lora_only:
+            self.requires_grad_(False)
+        for index, expert in enumerate(self.llm.configs):
+            if expert.lora_configs:
+                for module in self._expert_modules(index):
+                    for name, param in module.named_parameters():
+                        param.requires_grad_("lora_" in name)
+
     def freeze_vlm(self, freeze_action_expert: bool = False) -> int:
         """Freeze PaliGemma (vision + LLM expert-0). Optionally freeze expert-1.
 
@@ -906,35 +933,10 @@ class Pi0(model.BaseModel):
             if p.requires_grad:
                 p.requires_grad = False
                 frozen += 1
-        llm = self.llm
-        for p in llm.embedder.parameters():
-            if p.requires_grad:
-                p.requires_grad = False
-                frozen += 1
         expert_ids = (0, 1) if freeze_action_expert else (0,)
-        for block in llm.layers:
-            for expert_id in expert_ids:
-                for sub in (
-                    block.pre_attention_norms[expert_id],
-                    block.pre_ffw_norms[expert_id],
-                    block.mlps[expert_id],
-                ):
-                    for p in sub.parameters():
-                        if p.requires_grad:
-                            p.requires_grad = False
-                            frozen += 1
-                attn = block.attn
-                for proj_list in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
-                    proj = proj_list[expert_id]
-                    if proj is None:
-                        continue
-                    for p in proj.parameters():
-                        if p.requires_grad:
-                            p.requires_grad = False
-                            frozen += 1
         for expert_id in expert_ids:
-            if llm.final_norms[expert_id] is not None:
-                for p in llm.final_norms[expert_id].parameters():
+            for module in self._expert_modules(expert_id):
+                for p in module.parameters():
                     if p.requires_grad:
                         p.requires_grad = False
                         frozen += 1

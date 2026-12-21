@@ -112,6 +112,16 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             OmegaConf.select(model_cfg, "pytorch_numerics", default=False)
         ),
     }
+    for key in (
+        "action_expert_attn_rank",
+        "action_expert_ffn_rank",
+        "action_expert_attn_alpha",
+        "action_expert_ffn_alpha",
+        "action_expert_alpha_follows_rank",
+        "train_lora_only",
+    ):
+        if key in model_cfg:
+            pi0_kwargs[key] = model_cfg[key]
     discrete_state_input = OmegaConf.select(
         model_cfg, "discrete_state_input", default=None
     )
@@ -132,6 +142,10 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             pi0_kwargs["short_memory_drop_history_layer"] = int(drop_history_layer)
 
     pi0_config = Pi0Config(**pi0_kwargs)
+    if pi0_config.uses_native_lora and cfg.get("is_lora", False):
+        raise ValueError(
+            "Native Gemma LoRA requires is_lora=False; is_lora=True enables PEFT."
+        )
     rlt_cfg = build_rlt_config(model_cfg)
     runtime = {
         "num_steps": num_steps,

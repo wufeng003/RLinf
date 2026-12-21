@@ -9,7 +9,6 @@ model_type: "openpi"
 # Use precision: fp32 for FP32 optimizer updates; configure activations and FSDP MP separately.
 precision: null
 
-# LoRA is not used, but the shared model factory reads these keys.
 is_lora: False
 lora_rank: 32
 
@@ -43,6 +42,17 @@ openpi:
   action_env_dim: ${..action_dim}
   # Pi0 model shape: padded action dim, LLM/expert variants, prompt token budget.
   model_action_dim: 32
+  # For native LoRA set gemma_2b_lora / gemma_300m_lora and keep PEFT
+  # (is_lora) off. With task=rl set train_expert_only=false to train both.
   paligemma_variant: "gemma_2b"
   action_expert_variant: "gemma_300m"
+  # Defaults per branch: 16/16 (language), 32/32 (action), rank/alpha.
+  action_expert_attn_rank: null
+  action_expert_ffn_rank: null
+  action_expert_attn_alpha: null
+  action_expert_ffn_alpha: null
+  action_expert_alpha_follows_rank: false
+  # By default only the adapted Gemma branches freeze their base weights.
+  # Set true to also freeze vision, unadapted experts and Pi0 projections.
+  train_lora_only: false
   max_token_len: 200

@@ -91,6 +91,166 @@ def test_evo_device_preprocessing_preserves_per_frame_ranges_and_clipping(layout
     assert device[2] == host[2]
 
 
+def test_openpi_native_lora_independent_action_expert_settings():
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    config = Pi0Config(
+        pi05=True,
+        action_expert_variant="gemma_300m_lora",
+        action_expert_attn_rank=64,
+        action_expert_attn_alpha=16,
+        action_expert_ffn_rank=8,
+        action_expert_ffn_alpha=12,
+    )
+    adapters = config.get_action_expert_config().lora_configs
+    assert adapters["attn"].scaling_value == 0.25
+    assert adapters["ffn"].scaling_value == 1.5
+
+
+@pytest.mark.parametrize("only_adapters", [False, True])
+def test_openpi_native_lora_trainable_parameters(only_adapters):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    config = Pi0Config(
+        pi05=True,
+        paligemma_variant="gemma_2b_lora",
+        action_expert_variant="gemma_300m_lora",
+        action_expert_attn_rank=64,
+        action_expert_ffn_rank=8,
+        action_expert_alpha_follows_rank=True,
+        train_lora_only=only_adapters,
+    )
+    with torch.device("meta"):
+        model = Pi0(config)
+    block = model.llm.layers[0]
+    assert block.attn.q_proj[0].lora_a.shape == (8, 2048, 16)
+    assert block.attn.o_proj[1].lora_b.shape == (8, 64, 1024)
+    assert block.mlps[1].w_gating_lora_a.shape == (2, 1024, 8)
+    assert model.llm.configs[1].lora_configs["attn"].alpha == 64
+    assert model.llm.configs[1].lora_configs["ffn"].alpha == 8
+    for name, param in model.named_parameters():
+        expected = "lora_" in name or (
+            not only_adapters and not name.startswith("llm.")
+        )
+        assert param.requires_grad == expected, name
+    model.freeze_vlm()
+    assert not block.attn.q_proj[0].lora_a.requires_grad
+    assert block.attn.q_proj[1].lora_a.requires_grad
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"action_expert_ffn_rank": 0}, "rank"),
+        ({"action_expert_attn_alpha": float("nan")}, "alpha"),
+        (
+            {"action_expert_ffn_alpha": 2, "action_expert_alpha_follows_rank": True},
+            "conflicts",
+        ),
+        (
+            {"action_expert_variant": "gemma_300m", "action_expert_attn_rank": 2},
+            "LoRA action expert",
+        ),
+    ],
+)
+def test_openpi_native_lora_rejects_invalid_overrides(options, message):
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    with pytest.raises(ValueError, match=message):
+        Pi0Config(**{"action_expert_variant": "gemma_300m_lora", **options})
+
+
+@pytest.mark.parametrize("pytorch_numerics", [False, True])
+def test_openpi_native_lora_dual_expert_step_and_reload(tmp_path, pytorch_numerics):
+    from safetensors.torch import save_file
+
+    from rlinf.models.embodiment.openpi.checkpoint import (
+        load_base_safetensors,
+        load_full_weights,
+    )
+    from rlinf.models.embodiment.openpi.modules import gemma
+    from rlinf.models.embodiment.openpi.modules.lora import LoRAConfig
+
+    def build(adapted, alpha=5.0):
+        configs = [
+            gemma.Config(
+                width=width,
+                depth=1,
+                mlp_dim=24,
+                num_heads=2,
+                num_kv_heads=1,
+                head_dim=4,
+                lora_configs={
+                    "attn": LoRAConfig(rank=3, alpha=alpha),
+                    "ffn": LoRAConfig(rank=2, alpha=1.5),
+                }
+                if adapted
+                else {},
+            )
+            for width in (16, 8)
+        ]
+        return torch.nn.ModuleDict(
+            {"llm": gemma.Block(configs, pytorch_numerics=pytorch_numerics)}
+        )
+
+    base = build(False)
+    model = build(True)
+    path = tmp_path / "model.safetensors"
+    save_file(base.state_dict(), path)
+    load_base_safetensors(model, path)
+    for name, param in model.named_parameters():
+        param.requires_grad_("lora_" in name)
+    block = model["llm"]
+    xs = [torch.randn(1, 3, 16), torch.randn(1, 2, 8)]
+    positions = torch.arange(5)[None]
+    mask = torch.ones(1, 1, 5, 5, dtype=torch.bool)
+
+    # OpenPI reduces the head axis in both output-projection contractions.
+    proj = block.attn.o_proj[0]
+    x = torch.randn(1, 3, 2, 4)
+    expected = x.flatten(-2) @ proj.weight.T
+    expected += (
+        (x.flatten(-2) @ proj.lora_a.flatten(0, 1)) @ proj.lora_b.sum(0) * (5 / 3)
+    )
+    torch.testing.assert_close(proj(x.flatten(-2)), expected)
+
+    # Both the gated pair and the output weight use alpha / rank.
+    ffn = block.mlps[1]
+    gating = ffn.w_gating + (ffn.w_gating_lora_a @ ffn.w_gating_lora_b) * 0.75
+    linear = ffn.w_linear + (ffn.w_linear_lora_a @ ffn.w_linear_lora_b) * 0.75
+    gate = torch.nn.functional.gelu(xs[1] @ gating[0], approximate="tanh")
+    torch.testing.assert_close(ffn(xs[1]), (gate * (xs[1] @ gating[1])) @ linear)
+
+    def run(net):
+        return net["llm"](xs, None, positions, mask, [None, None])[0]
+
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    loss = sum(out.square().mean() for out in run(model))
+    loss.backward()
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            assert torch.isfinite(param.grad).all() and param.grad.count_nonzero(), name
+        else:
+            assert param.grad is None, name
+    optimizer.step()
+    for name, param in base.named_parameters():
+        torch.testing.assert_close(model.get_parameter(name), param)
+
+    full = tmp_path / "full_weights.pt"
+    torch.save(model.state_dict(), full)
+    restored = build(True, alpha=1.0)
+    load_full_weights(restored, full, expect_rlt=False)
+    torch.testing.assert_close(run(restored), run(model))
+    with pytest.raises(RuntimeError, match="Unexpected native LoRA"):
+        load_full_weights(base, full, expect_rlt=False)
+    partial = model.state_dict()
+    del partial["llm.attn.q_proj.0.lora_a"]
+    save_file(partial, path)
+    with pytest.raises(RuntimeError, match="q_proj.0.lora_a"):
+        load_base_safetensors(restored, path)
+
+
 def test_openpi_fused_attention_preserves_fully_masked_query_rows(monkeypatch):
     import rlinf.models.embodiment.openpi.modules.utils as openpi_utils
     from rlinf.models.embodiment.openpi.modules.gemma import Attention
