@@ -1,0 +1,77 @@
+defaults:
+  - env/isaaclab_bar@env.eval
+  - model/pi0_5@rollout.model
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env,rollout: all
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  rtc:
+    enabled: true
+    # adaptive keeps RLinf's delay estimation and immediate handoff.
+    schedule_mode: openpi
+    # OpenPI counts from handoff to request, then from request to earliest handoff.
+    replan_steps: 5
+    expected_delay_steps: 5  # --rtc-delay-steps in the Bar client
+    chunk_pause_seconds: 0.05
+    # Adaptive scheduling parameters.
+    min_exec_horizon: 2
+    initial_delay_steps: 1
+    delay_buffer_size: 8
+    fixed_delay_steps: 0
+    inject_delay_ms: 0
+  logger:
+    log_path: "../results"
+    experiment_name: "isaaclab_bar_pi05_rtc"
+
+env:
+  group_name: "EnvGroup"
+  eval:
+    rollout_epoch: 1
+    seed: 5
+    video_cfg:
+      video_base_dir: ${runner.logger.log_path}/video/eval
+
+rollout:
+  group_name: "RolloutGroup"
+  rollout_backend: huggingface
+  pipeline_stage_num: 1
+  enable_offload: false
+  model:
+    model_path: ${oc.env:HOME}/rlinf_runs/bar_60000_unmerged
+    precision: bf16
+    num_action_chunks: 50
+    action_dim: 16
+    num_steps: 10
+    is_lora: false
+    openpi:
+      task: eval
+      config_name: pi05_isaaclab_bar
+      action_horizon: 50
+      paligemma_variant: gemma_2b_lora
+      action_expert_variant: gemma_300m_lora
+      action_expert_attn_rank: 32
+      action_expert_ffn_rank: 32
+      action_expert_attn_alpha: 32.0
+      action_expert_ffn_alpha: 32.0
+      train_lora_only: true
+      torch_compile: false
+      image_augmentation: false
+      rtc_enabled: true
+      rtc_guidance_mode: vjp
+      rtc_guidance_clip: 5.0
+    openpi_data:
+      norm_stats_path: ${rollout.model.model_path}/assets/local/isaaclab_bar_100/norm_stats.json

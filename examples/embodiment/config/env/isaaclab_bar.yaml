@@ -7,11 +7,11 @@ seed: 0
 group_size: 1
 reward_coef: 1.0
 use_fixed_reset_state_ids: false
-max_steps_per_rollout_epoch: 250
-max_episode_steps: 250
+max_steps_per_rollout_epoch: 300
+max_episode_steps: 300
 
 video_cfg:
-  save_video: false
+  save_video: true
   info_on_video: true
   fps: 20
   video_base_dir: ${runner.logger.log_path}/video/train

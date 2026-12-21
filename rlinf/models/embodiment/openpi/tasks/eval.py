@@ -91,7 +91,7 @@ class Pi0Eval(EnvIO, Pi0):
             )
         observation = self.env_obs_to_observation(env_obs)
         if rtc_context is not None and self.rtc_enabled:
-            if self.rtc_guidance_mode != "approx":
+            if self.rtc_guidance_mode not in ("approx", "vjp"):
                 raise NotImplementedError(
                     f"Unsupported RTC guidance mode: {self.rtc_guidance_mode!r}"
                 )
@@ -181,6 +181,7 @@ class Pi0Eval(EnvIO, Pi0):
             noise=noise,
             rng=rng,
             guidance_clip=self.rtc_guidance_clip,
+            guidance_mode=self.rtc_guidance_mode,
         )
         actions = self.decode_actions(model_actions, observation.state)
         B = actions.shape[0]

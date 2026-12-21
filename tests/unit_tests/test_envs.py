@@ -749,3 +749,186 @@ def test_isaaclab_bar_observation_preserves_stereo_and_joint_order():
     torch.testing.assert_close(obs["main_images"], policy["zed_left"])
     torch.testing.assert_close(obs["wrist_images"], policy["zed_right"])
     assert obs["task_descriptions"] == [env.task_description] * 2
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"schedule_mode": "unknown"}, "schedule_mode"),
+        ({"replan_steps": 0}, "replan_steps"),
+        ({"expected_delay_steps": -1}, "expected_delay_steps"),
+        ({"expected_delay_steps": 2.5}, "expected_delay_steps"),
+        ({"replan_steps": 6}, "fit the action chunk"),
+    ],
+)
+def test_rtc_rejects_invalid_schedule(settings, error):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"rtc": {"enabled": True, "schedule_mode": "openpi", **settings}},
+            "env": {"eval": _env("isaaclab", 1)},
+        }
+    )
+    with pytest.raises(ValueError, match=error):
+        validate_eval_env_cfg(cfg, env_world_size=1, stage_num=1, num_action_chunks=10)
+
+
+def _run_rtc_eval(
+    mode, latency, *, length=6, horizon=12, done_at=10, episodes=1, replan=2, delay=2
+):
+    """Run the worker against a simulator and a channel timed in control steps."""
+    from types import SimpleNamespace
+
+    from rlinf.data.schema.embodied_types import RTCActionResponse
+    from rlinf.scheduler.manager import WorkerAddress
+    from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
+
+    class Sim:
+        def __init__(self):
+            self.actions = []
+            self.states = np.zeros((1, 1), dtype=np.float32)
+
+        def reset(self):
+            assert not channel.pending
+            self.step_count = 0
+            self.states.fill(0)
+            return {"states": self.states}, {}
+
+        def step(self, action):
+            self.actions.append(int(action[0, 0]))
+            self.step_count += 1
+            self.states.fill(self.step_count)
+            done = torch.tensor([self.step_count == done_at])
+            info = (
+                {"episode": {"success_once": torch.tensor([False])}}
+                if done.any()
+                else {}
+            )
+            return (
+                {"states": self.states},
+                torch.zeros(1),
+                done,
+                torch.zeros_like(done),
+                info,
+            )
+
+    class RolloutChannel:
+        def __init__(self):
+            self.requests = []
+            self.pending = False
+
+        def put(self, item, key, async_op):
+            assert not self.pending
+            self.requests.append((sim.step_count, item))
+            self.pending = item.request_type != "stop"
+
+        def get(self, key, async_op):
+            assert async_op and self.pending
+            return self
+
+        def done(self):
+            return sim.step_count >= self.requests[-1][0] + latency
+
+        def wait(self):
+            assert self.pending
+            self.pending = False
+            req = self.requests[-1][1]
+            actions = torch.tensor(
+                [[[req.chunk_id * 100 + i, 0.0] for i in range(length)]]
+            )
+            return RTCActionResponse(actions=actions, chunk_id=req.chunk_id)
+
+    rtc = {"enabled": True, "min_exec_horizon": 2}
+    if mode is not None:
+        rtc["schedule_mode"] = mode
+    if mode == "openpi":
+        rtc.update(replan_steps=replan, expected_delay_steps=delay)
+    env_cfg = _env("isaaclab", 1, max_steps_per_rollout_epoch=horizon, auto_reset=True)
+    worker = object.__new__(RTCEnvWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"rtc": rtc},
+            "env": {"eval": env_cfg},
+            "rollout": {"group_name": "Rollout"},
+        }
+    )
+    validate_eval_env_cfg(
+        worker.cfg, env_world_size=1, stage_num=1, num_action_chunks=length
+    )
+    worker._rank = 0
+    worker._world_size = 1
+    worker._worker_address = WorkerAddress("Env", ranks=0)
+    worker._manager_proxy = SimpleNamespace(
+        get_worker_info=lambda _: SimpleNamespace(group_world_size=1)
+    )
+    worker.eval_chunk_pause_seconds = 0.0
+    worker.stage_num = 1
+    worker.eval_rollout_epoch = episodes
+    worker.eval_enable_offload = False
+    worker.eval_assignment = EnvLayout(worker.cfg.env.eval, 1, "env.eval").assign(0)
+    worker._eval_policy_obs_spec = PolicyObsSpec()
+    worker.model_cfg = OmegaConf.create(
+        {"model_type": "openpi", "num_action_chunks": length, "action_dim": 2}
+    )
+    sim = Sim()
+    channel = RolloutChannel()
+    worker.eval_env_list = [sim]
+    metrics = worker.evaluate(channel, channel)
+    assert channel.requests[-1][1].request_type == "stop"
+    replans = [
+        (step, req) for step, req in channel.requests if req.request_type == "replan"
+    ]
+    assert all(req.obs["states"].item() == step for step, req in replans)
+    return sim.actions, replans, metrics
+
+
+@pytest.mark.parametrize(
+    ("mode", "latency", "actions", "starts", "waits"),
+    [
+        ("openpi", 0, [0, 1, 2, 3, 102, 103, 104, 105, 202, 203], [2, 6], 0),
+        ("openpi", 3, [0, 1, 2, 3, 4, 103, 104, 105, 202, 203], [2, 6], 1),
+        ("openpi", 100, [0, 1, 2, 3, 4, 5, 104, 105, 202, 203], [2, 6], 2),
+        (None, 0, [0, 1, 2, 101, 102, 201, 202, 301, 302, 401], [2, 4, 6, 8], 0),
+        ("adaptive", 100, [0, 1, 2, 3, 4, 5, 5, 5, 5, 5], [2], 0),
+    ],
+)
+def test_rtc_worker_schedules_async_responses(mode, latency, actions, starts, waits):
+    actual, replans, metrics = _run_rtc_eval(mode, latency)
+    assert actual == actions
+    assert [step for step, _ in replans] == starts
+    if mode == "openpi":
+        assert [req.executed_horizon for _, req in replans] == [2, 4]
+        assert all(req.predicted_delay_steps == 2 for _, req in replans)
+        assert metrics["rtc_chunk_waits"].item() == waits
+    else:
+        assert "rtc_chunk_waits" not in metrics
+
+
+def test_openpi_rtc_counts_from_late_handoff_and_skips_final_request():
+    actions, replans, metrics = _run_rtc_eval(
+        "openpi", 3, length=12, horizon=14, done_at=None
+    )
+    assert [(step, req.executed_horizon) for step, req in replans] == [(2, 2), (7, 5)]
+    assert actions[5] == 103 and actions[10] == 203
+    assert metrics["rtc_handoffs"].tolist() == [2]
+    assert metrics["episode_len"].tolist() == [14]
+    assert compute_evaluate_metrics([metrics])["num_trajectories"] == 1
+
+
+def test_openpi_rtc_drains_pending_and_restarts_each_episode():
+    actions, replans, metrics = _run_rtc_eval("openpi", 100, done_at=3, episodes=2)
+    assert actions == [0, 1, 2] * 2
+    assert [(step, req.chunk_id) for step, req in replans] == [(2, 1), (2, 1)]
+    assert metrics["rtc_replans"].tolist() == [1, 1]
+    assert metrics["rtc_handoffs"].tolist() == [0, 0]
+
+
+def test_openpi_rtc_shortens_delay_when_only_one_old_action_remains():
+    actions, replans, metrics = _run_rtc_eval(
+        "openpi", 100, length=6, horizon=8, done_at=None, replan=1, delay=4
+    )
+    assert [(step, req.predicted_delay_steps) for step, req in replans] == [
+        (1, 4),
+        (6, 1),
+    ]
+    assert actions == [0, 1, 2, 3, 4, 5, 105, 201]
+    assert metrics["rtc_chunk_waits"].item() == 2

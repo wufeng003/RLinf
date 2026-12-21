@@ -22,6 +22,7 @@ sampler; the Euler loop below is the vendored-Pi0 implementation.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -84,6 +85,27 @@ def build_rtc_target_and_mask(
     return target, mask
 
 
+@torch.enable_grad()
+def _vjp_velocity(
+    velocity: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+    noise_time: float,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    cap: float,
+) -> torch.Tensor:
+    """Pull back the weighted endpoint error to the current noisy actions."""
+    x = x.detach().requires_grad_(True)
+    v = velocity(x).float()
+    endpoint = x - noise_time * v
+    error = (target - endpoint.detach()) * mask
+    (correction,) = torch.autograd.grad(endpoint, x, grad_outputs=error)
+    signal_time = 1.0 - noise_time
+    gain = (noise_time**2 + signal_time**2) / max(noise_time * signal_time, 1e-6)
+    return v.detach() - min(gain, cap) * correction
+
+
+@torch.inference_mode(False)
 @torch.no_grad()
 def sample_actions_with_rtc_guidance(
     pi0_model,
@@ -94,8 +116,11 @@ def sample_actions_with_rtc_guidance(
     noise: torch.Tensor | None = None,
     rng: torch.Generator | None = None,
     guidance_clip: float = 5.0,
+    guidance_mode: str = "approx",
 ) -> torch.Tensor:
     """Euler ODE sampling with overlap guidance against the previous chunk."""
+    if guidance_mode not in ("approx", "vjp"):
+        raise ValueError(f"Unsupported RTC guidance mode: {guidance_mode!r}")
     observation = preprocess_observation(observation, train=False)
     B = observation.state.shape[0]
     device = observation.state.device
@@ -127,6 +152,31 @@ def sample_actions_with_rtc_guidance(
     )
 
     x_t = noise
+    if guidance_mode == "vjp":
+        # Only the suffix depends on x_t. Reuse the detached prefix across steps.
+        def velocity(value: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
+            suffix = pi0_model.run_suffix(
+                observation, value, time, kv_cache, prefix_mask
+            )
+            return pi0_model.velocity_from_suffix(suffix)
+
+        for idx in range(num_steps):
+            t = 1.0 - idx / num_steps
+            time = torch.full((B,), t, device=device, dtype=torch.float32)
+            if prev_remaining is None or not prev_remaining.numel():
+                v = velocity(x_t, time).float()
+            else:
+                v = _vjp_velocity(
+                    lambda x, time=time: velocity(x, time),
+                    x_t,
+                    t,
+                    target,
+                    mask,
+                    guidance_clip,
+                )
+            x_t = x_t - v / num_steps
+        return x_t
+
     paper_tau = torch.tensor(0.0, device=device, dtype=noise.dtype)
     dt = torch.tensor(1.0 / num_steps, device=device, dtype=noise.dtype)
     idx_step = torch.empty(B, device=device, dtype=torch.long)

@@ -47,6 +47,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
         self.inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         self.fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
         self.eval_chunk_pause_seconds = float(rtc_cfg.get("chunk_pause_seconds", 0.0))
+        self.rtc_schedule_mode = str(rtc_cfg.get("schedule_mode", "adaptive"))
 
     async def evaluate(self, input_channel: Channel, output_channel: Channel):
         """Serve RTC requests until the env worker sends an explicit stop."""
@@ -105,6 +106,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
                 SupportedEnvType(self.cfg.env.eval.env_type)
                 is not SupportedEnvType.REAL
                 and self.eval_chunk_pause_seconds > 0
+                and self.rtc_schedule_mode != "openpi"
             ):
                 delay_steps = max(
                     self.fixed_delay_steps, rtc_request.predicted_delay_steps

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Real-Time Control (RTC) env worker for real-world OpenPI evaluation.
+"""Real-Time Control (RTC) env worker for OpenPI evaluation.
 
 This subclass overrides :meth:`evaluate` so that actions are executed
 step-by-step while the next action chunk is requested asynchronously from the
@@ -21,6 +21,7 @@ rollout worker, hiding inference latency behind control execution.
 
 import time
 from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -38,6 +39,35 @@ from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.layout import EnvLayout
 from rlinf.scheduler import Channel
 from rlinf.workers.env.env_worker import EnvWorker
+
+
+@dataclass
+class _OpenPIRTCSchedule:
+    """Schedule one outstanding request in episode control steps."""
+
+    replan_steps: int
+    delay_steps: int
+    horizon: int
+    next_request_step: int = field(init=False)
+    switch_step: int = field(init=False, default=0)
+
+    def __post_init__(self) -> None:
+        self.next_request_step = self.replan_steps
+
+    def start_if_due(self, step: int, remaining: int) -> int | None:
+        """Set the earliest handoff and return the guidance delay when due."""
+        chunk_end = step + remaining
+        if step < min(self.next_request_step, chunk_end - self.delay_steps):
+            return None
+        if step + self.delay_steps >= self.horizon and chunk_end >= self.horizon:
+            return None
+        delay = min(self.delay_steps, remaining)
+        self.switch_step = step + delay
+        return delay
+
+    def switched(self, step: int) -> None:
+        """Count the next interval from the actual handoff, even for late replies."""
+        self.next_request_step = step + self.replan_steps
 
 
 class RTCEnvWorker(EnvWorker):
@@ -59,9 +89,8 @@ class RTCEnvWorker(EnvWorker):
         rtc_cfg = self.cfg.runner.get("rtc", {})
         if not rtc_cfg.get("enabled", False):
             return
-        assert str(self.cfg.actor.model.model_type) == "openpi", (
-            "RTC real-world evaluation is currently integrated for the "
-            "openpi policy path."
+        assert str(self.model_cfg.model_type) == "openpi", (
+            f"RTC evaluation requires an openpi policy, got {self.model_cfg.model_type}."
         )
         assert self.stage_num == 1, (
             "RTC real-world evaluation currently supports a single pipeline stage."
@@ -133,6 +162,8 @@ class RTCEnvWorker(EnvWorker):
     def _copy_rtc_obs(self, obs):
         if isinstance(obs, torch.Tensor):
             return obs.clone()
+        if isinstance(obs, np.ndarray):
+            return obs.copy()
         if isinstance(obs, dict):
             return {key: self._copy_rtc_obs(value) for key, value in obs.items()}
         if isinstance(obs, list):
@@ -238,8 +269,12 @@ class RTCEnvWorker(EnvWorker):
         min_exec_horizon = int(rtc_cfg.get("min_exec_horizon", 2))
         initial_delay_steps = int(rtc_cfg.get("initial_delay_steps", 1))
         delay_buffer_size = int(rtc_cfg.get("delay_buffer_size", 8))
+        openpi_mode = rtc_cfg.get("schedule_mode", "adaptive") == "openpi"
+        max_eval_steps = self.eval_assignment.cfg.max_steps_per_rollout_epoch
+        period = self.eval_chunk_pause_seconds
 
         eval_metrics = defaultdict(list)
+        rtc_metrics = defaultdict(list)
         stage_id = 0
         stop_eval_on_success = bool(
             self.cfg.runner.get("stop_eval_on_keyboard_success", False)
@@ -261,7 +296,13 @@ class RTCEnvWorker(EnvWorker):
             episode_step = 0
             episode_success = False
             episode_done = False
-            delay_buffer = deque([initial_delay_steps], maxlen=delay_buffer_size)
+            schedule = None
+            if openpi_mode:
+                schedule = _OpenPIRTCSchedule(
+                    rtc_cfg.replan_steps, rtc_cfg.expected_delay_steps, max_eval_steps
+                )
+            else:
+                delay_buffer = deque([initial_delay_steps], maxlen=delay_buffer_size)
 
             self.send_rtc_request(
                 rollout_channel,
@@ -269,7 +310,7 @@ class RTCEnvWorker(EnvWorker):
                     obs=self._eval_policy_obs_spec.apply(env_batch["obs"]),
                     request_type="bootstrap",
                     executed_horizon=0,
-                    predicted_delay_steps=initial_delay_steps,
+                    predicted_delay_steps=0 if schedule else initial_delay_steps,
                     chunk_id=chunk_id,
                 ),
                 mode="eval",
@@ -280,29 +321,69 @@ class RTCEnvWorker(EnvWorker):
             current_chunk_actions = self._prepare_rtc_actions(rtc_response)
             current_chunk_index = 0
             current_chunk_len = current_chunk_actions.shape[1]
+            if schedule and current_chunk_len != self.model_cfg.num_action_chunks:
+                raise ValueError(
+                    f"OpenPI RTC expected {self.model_cfg.num_action_chunks} actions "
+                    f"per chunk, got {current_chunk_len}."
+                )
             pending_rtc_response = None
             request_start_step = 0
+            replan_count = handoff_count = wait_count = 0
+            wait_seconds = 0.0
 
-            max_eval_steps = self.cfg.env.eval.max_steps_per_rollout_epoch
+            next_tick = time.monotonic()
             while episode_step < max_eval_steps:
-                if self.eval_chunk_pause_seconds > 0:
-                    step_start = time.time()
+                if period > 0:
+                    if schedule:
+                        time.sleep(max(0.0, next_tick - time.monotonic()))
+                    else:
+                        step_start = time.monotonic()
 
-                if pending_rtc_response is not None and pending_rtc_response.done():
+                exhausted = current_chunk_index >= current_chunk_len
+                response_ready = (
+                    pending_rtc_response is not None
+                    and (schedule is None or episode_step >= schedule.switch_step)
+                    and pending_rtc_response.done()
+                )
+                # Only OpenPI waits on exhaustion. Adaptive repeats the last action.
+                if response_ready or (
+                    schedule and exhausted and pending_rtc_response is not None
+                ):
+                    if not response_ready:
+                        wait_started = time.monotonic()
                     rtc_response = pending_rtc_response.wait()
+                    if not response_ready:
+                        wait_seconds += time.monotonic() - wait_started
+                        wait_count += 1
                     observed_delay_steps = max(episode_step - request_start_step, 0)
-                    delay_buffer.append(observed_delay_steps)
                     current_chunk_actions = self._prepare_rtc_actions(rtc_response)
                     current_chunk_len = current_chunk_actions.shape[1]
+                    # The new chunk starts at the observation used to request it.
                     current_chunk_index = observed_delay_steps
                     pending_rtc_response = None
                     chunk_id = rtc_response.chunk_id
+                    if schedule:
+                        schedule.switched(episode_step)
+                        handoff_count += 1
+                    else:
+                        delay_buffer.append(observed_delay_steps)
 
-                if (
-                    pending_rtc_response is None
-                    and current_chunk_index >= min_exec_horizon
-                ):
-                    predicted_delay_steps = int(max(delay_buffer))
+                if schedule and current_chunk_index >= current_chunk_len:
+                    raise RuntimeError(
+                        "OpenPI RTC has no action for the current step after waiting "
+                        f"for a replacement chunk (step={episode_step}, offset={current_chunk_index}, "
+                        f"chunk_length={current_chunk_len})"
+                    )
+
+                predicted_delay_steps = None
+                if pending_rtc_response is None:
+                    if schedule:
+                        predicted_delay_steps = schedule.start_if_due(
+                            episode_step, current_chunk_len - current_chunk_index
+                        )
+                    elif current_chunk_index >= min_exec_horizon:
+                        predicted_delay_steps = int(max(delay_buffer))
+                if predicted_delay_steps is not None:
                     # Request the next chunk without blocking control execution.
                     self.send_rtc_request(
                         rollout_channel,
@@ -323,12 +404,16 @@ class RTCEnvWorker(EnvWorker):
                         input_channel, mode="eval", async_op=True
                     )
                     request_start_step = episode_step
+                    if schedule:
+                        replan_count += 1
 
                 action_index = current_chunk_index
                 if action_index >= current_chunk_len:
                     action_index = current_chunk_len - 1
 
                 env_action = current_chunk_actions[:, action_index]
+                if schedule and period > 0:
+                    next_tick = time.monotonic() + period
                 env_output, env_info = self._evaluate_rtc_action(env_action, stage_id)
 
                 for key, value in env_info.items():
@@ -342,9 +427,8 @@ class RTCEnvWorker(EnvWorker):
                     env_output.dones.any()
                 )
 
-                if self.eval_chunk_pause_seconds > 0:
-                    step_elapsed = time.time() - step_start
-                    remaining = self.eval_chunk_pause_seconds - step_elapsed
+                if not schedule and period > 0:
+                    remaining = period - (time.monotonic() - step_start)
                     if remaining > 0:
                         time.sleep(remaining)
 
@@ -355,8 +439,19 @@ class RTCEnvWorker(EnvWorker):
                 pending_rtc_response.wait()
                 pending_rtc_response = None
 
+            if schedule:
+                for key, value in (
+                    ("rtc_replans", replan_count),
+                    ("rtc_handoffs", handoff_count),
+                    ("rtc_chunk_waits", wait_count),
+                    ("rtc_chunk_wait_seconds", wait_seconds),
+                ):
+                    rtc_metrics[key].append(torch.tensor([value], dtype=torch.float32))
+
             if not episode_done:
                 existing_keys = set(eval_metrics.keys())
+                if schedule:
+                    existing_keys.update(("success_once", "episode_len"))
                 default_values = {
                     "success_once": 0.0,
                     "return": 0.0,
@@ -391,6 +486,7 @@ class RTCEnvWorker(EnvWorker):
             ):
                 self.eval_env_list[stage_id].offload()
 
+        eval_metrics.update(rtc_metrics)
         for key, value in eval_metrics.items():
             eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
 

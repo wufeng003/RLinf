@@ -5795,3 +5795,22 @@ def test_sd3_pretraining_auxiliary_placement_and_gradients(sd3_policy, offload):
     finally:
         hook.remove()
         model.to("cpu")
+
+
+@pytest.mark.parametrize("noise_time", [1.0, 0.5, 0.1])
+def test_openpi_rtc_vjp_couples_actions_without_parameter_gradients(noise_time):
+    from rlinf.models.embodiment.openpi.sampling.rtc_guidance import _vjp_velocity
+
+    # The first endpoint depends on both actions. Its error must also steer the second.
+    weight = torch.nn.Parameter(torch.tensor([[0.5, 2.0], [1.0, -0.25]]))
+    x = torch.tensor([1.0, -0.5])
+    target = torch.tensor([2.0, 4.0])
+    mask = torch.tensor([1.0, 0.0])
+    with torch.no_grad():
+        result = _vjp_velocity(lambda z: weight @ z, x, noise_time, target, mask, 5.0)
+        jacobian = torch.eye(2) - noise_time * weight
+        error = mask * (target - jacobian @ x)
+        gain = 2.0 if noise_time == 0.5 else 5.0
+        expected = weight @ x - gain * (jacobian.T @ error)
+    torch.testing.assert_close(result, expected)
+    assert not result.requires_grad and not x.requires_grad and weight.grad is None

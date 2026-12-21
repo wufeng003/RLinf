@@ -1341,6 +1341,30 @@ def validate_env_training_cfg(
         )
 
 
+def validate_rtc_schedule_cfg(rtc_cfg: DictConfig, chunk_length: int) -> None:
+    """Check the RTC request interval and handoff delay against the action chunk."""
+    mode = rtc_cfg.get("schedule_mode", "adaptive")
+    if mode == "adaptive":
+        return
+    if mode != "openpi":
+        raise ValueError(
+            f"runner.rtc.schedule_mode must be 'adaptive' or 'openpi', got {mode!r}."
+        )
+    with open_dict(rtc_cfg):
+        for key in ("replan_steps", "expected_delay_steps"):
+            value = rtc_cfg.setdefault(key, 5)
+            if type(value) is not int or value < 1:
+                raise ValueError(
+                    f"runner.rtc.{key} must be a positive integer, got {value!r}."
+                )
+    if rtc_cfg.replan_steps + rtc_cfg.expected_delay_steps > chunk_length:
+        raise ValueError(
+            "OpenPI RTC replan_steps + expected_delay_steps must fit the action "
+            f"chunk, got {rtc_cfg.replan_steps} + {rtc_cfg.expected_delay_steps} "
+            f"> {chunk_length}."
+        )
+
+
 def validate_eval_env_cfg(
     cfg: DictConfig, env_world_size: int, stage_num: int, num_action_chunks: int
 ) -> int:
@@ -1355,6 +1379,9 @@ def validate_eval_env_cfg(
     Returns:
         The number of eval envs each env worker runs per pipeline stage.
     """
+    rtc_cfg = cfg.get("runner", {}).get("rtc", {})
+    if rtc_cfg.get("enabled", False):
+        validate_rtc_schedule_cfg(rtc_cfg, num_action_chunks)
     resolve_env_mode_cfg(cfg.env.eval, "env.eval", env_world_size)
     assert cfg.env.eval.total_num_envs > 0, (
         "Total number of parallel environments for evaluation must be greater than 0"
@@ -1375,6 +1402,9 @@ def validate_eval_env_cfg(
             "env.eval.total_num_envs // env_world_size // rollout.pipeline_stage_num "
             f"must be divisible by {env_path}.group_size"
         )
+        # OpenPI RTC executes one step at a time and can end inside a chunk.
+        if rtc_cfg.get("enabled", False) and rtc_cfg.get("schedule_mode") == "openpi":
+            continue
         assert eval_env_cfg.max_steps_per_rollout_epoch % num_action_chunks == 0, (
             f"{env_path}.max_steps_per_rollout_epoch must be divisible by "
             f"actor.model.num_action_chunks ({num_action_chunks}), got "
