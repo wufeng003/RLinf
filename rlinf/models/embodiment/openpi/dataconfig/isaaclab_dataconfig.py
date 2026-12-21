@@ -63,3 +63,36 @@ class LeRobotIsaacLabStackCubeDataConfig(DataConfigFactory):
             model_transforms=model_transforms,
             action_sequence_keys=("action",),
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotIsaacLabBarDataConfig(DataConfigFactory):
+    """Load stereo Bar demonstrations with absolute dual-arm pose targets."""
+
+    @override
+    def create(
+        self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig
+    ) -> DataConfig:
+        repack = _transforms.RepackTransform(
+            {
+                "observation/image": "zed_left",
+                "observation/wrist_image": "zed_right",
+                "observation/state": "state",
+                "actions": "actions",
+                "prompt": "prompt",
+            }
+        )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=_transforms.Group(inputs=[repack]),
+            data_transforms=_transforms.Group(
+                inputs=[
+                    isaaclab_policy.IsaacLabBarInputs(
+                        model_type=model_config.model_type
+                    )
+                ],
+                outputs=[isaaclab_policy.IsaacLabBarOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
+            action_sequence_keys=("actions",),
+        )

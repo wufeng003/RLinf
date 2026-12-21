@@ -50,6 +50,7 @@ from rlinf.models.embodiment.openpi.dataconfig.gsenv_dataconfig import (
     LeRobotGSEnvDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.isaaclab_dataconfig import (
+    LeRobotIsaacLabBarDataConfig,
     LeRobotIsaacLabStackCubeDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.libero_dataconfig import (
@@ -582,6 +583,16 @@ _CONFIGS = [
             action_train_with_rotation_6d=False,  # User can add extra config in custom dataset
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
+    ),
+    TrainConfig(
+        name="pi05_isaaclab_bar",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=50, discrete_state_input=True
+        ),
+        data=LeRobotIsaacLabBarDataConfig(
+            repo_id="local/isaaclab_bar_100",
+            base_config=DataConfig(prompt_from_task=True),
+        ),
     ),
     TrainConfig(
         name="pi05_isaaclab_stack_cube",

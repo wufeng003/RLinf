@@ -1,0 +1,23 @@
+env_type: isaaclab
+total_num_envs: 1
+auto_reset: false
+ignore_terminations: false
+use_rel_reward: false
+seed: 0
+group_size: 1
+reward_coef: 1.0
+use_fixed_reset_state_ids: false
+max_steps_per_rollout_epoch: 250
+max_episode_steps: 250
+
+video_cfg:
+  save_video: false
+  info_on_video: true
+  fps: 20
+  video_base_dir: ${runner.logger.log_path}/video/train
+
+init_params:
+  id: Bar
+  num_envs: null
+  max_episode_steps: ${..max_episode_steps}
+  task_description: "Pick up the bar and insert it into the slot"

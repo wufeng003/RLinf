@@ -722,3 +722,30 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
 
     with pytest.raises(AssertionError, match=r"env.train.envs.maniskill needs"):
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
+
+
+def test_isaaclab_bar_observation_preserves_stereo_and_joint_order():
+    pytest.importorskip("gymnasium")
+    from rlinf.envs import get_env_cls
+
+    cfg = OmegaConf.create({"init_params": {"id": "Bar"}})
+    cls = get_env_cls("isaaclab", cfg)
+    env = object.__new__(cls)
+    env.num_envs = 2
+    env.task_description = "insert the bar"
+    state = torch.arange(64).reshape(2, 32).float()
+    policy = {
+        "zed_left": torch.zeros(2, 8, 10, 3, dtype=torch.uint8),
+        "zed_right": torch.ones(2, 8, 10, 3, dtype=torch.uint8),
+    }
+    for side, arm in zip(("left", "right"), state.chunk(2, dim=-1), strict=True):
+        policy[f"joint_pos_{side}"] = torch.cat([arm[:, :7], arm[:, 14:]], dim=-1)
+        policy[f"eef_pos_{side}_b"] = arm[:, 7:10]
+        policy[f"eef_quat_{side}_b"] = arm[:, 10:14]
+        policy[f"gripper_{side}_pos"] = arm[:, 14:]
+
+    obs = env._wrap_obs({"policy": policy})
+    torch.testing.assert_close(obs["states"], state)
+    torch.testing.assert_close(obs["main_images"], policy["zed_left"])
+    torch.testing.assert_close(obs["wrist_images"], policy["zed_right"])
+    assert obs["task_descriptions"] == [env.task_description] * 2

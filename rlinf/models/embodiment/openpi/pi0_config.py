@@ -40,6 +40,7 @@ class Pi0Config:
     pi05: bool = False
     discrete_state_input: bool | None = None
     pcd: bool = False
+    image_augmentation: bool = True
     short_memory: bool = False
     # Mix history every fourth block through index 15; later blocks use only
     # the current frame.

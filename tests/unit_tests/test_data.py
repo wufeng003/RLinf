@@ -1135,6 +1135,68 @@ def test_openpi_libero_config_maps_dataset_fields(
     assert transformed["prompt"] == sample["prompt"]
 
 
+def test_openpi_isaaclab_bar_stereo_and_pose_labels():
+    pytest.importorskip("openpi")
+    from openpi import transforms
+
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+
+    config = get_openpi_config("pi05_isaaclab_bar")
+    data = config.data.create(config.assets_dirs, config.model)
+    assert config.model.action_horizon == 50
+    assert config.model.discrete_state_input
+    assert data.action_sequence_keys == ("actions",)
+    assert data.prompt_from_task
+    encode = transforms.compose(
+        [*data.repack_transforms.inputs, *data.data_transforms.inputs]
+    )
+    sample = {
+        "zed_left": torch.zeros(3, 8, 10),
+        "zed_right": torch.ones(3, 8, 10),
+        "state": torch.arange(32),
+        "actions": torch.arange(1000).reshape(50, 20),
+        "prompt": "insert the bar",
+    }
+    inputs = encode(sample)
+    assert inputs["image"]["base_0_rgb"].shape == (8, 10, 3)
+    np.testing.assert_array_equal(inputs["image"]["base_0_rgb"], 0)
+    np.testing.assert_array_equal(inputs["image"]["left_wrist_0_rgb"], 255)
+    assert inputs["image_mask"] == {
+        "base_0_rgb": True,
+        "left_wrist_0_rgb": True,
+        "right_wrist_0_rgb": False,
+    }
+    np.testing.assert_array_equal(inputs["state"], sample["state"])
+    np.testing.assert_array_equal(inputs["actions"], sample["actions"])
+    assert inputs["prompt"] == sample["prompt"]
+    with pytest.raises(ValueError, match="state shape"):
+        encode({**sample, "state": torch.zeros(20)})
+    with pytest.raises(ValueError, match="20-D"):
+        encode({**sample, "actions": torch.zeros(50, 16)})
+
+
+def test_openpi_isaaclab_bar_decodes_absolute_commands():
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi.policies.isaaclab_policy import (
+        IsaacLabBarOutputs,
+    )
+
+    # Identity on the left and a 90-degree turn about Z on the right.
+    actions = np.zeros((2, 32), dtype=np.float32)
+    actions[:, :10] = [1, 2, 3, 1, 0, 0, 0, 1, 0, -0.5]
+    actions[:, 10:20] = [4, 5, 6, 0, 1, 0, -1, 0, 0, 0]
+    actions[:, 20:] = 99
+    decode = IsaacLabBarOutputs()
+    commands = decode({"actions": actions})["actions"]
+    q = np.sqrt(0.5)
+    expected = [1, 2, 3, 1, 0, 0, 0, -1, 4, 5, 6, q, 0, 0, q, 1]
+    np.testing.assert_allclose(commands, [expected, expected], atol=1e-6)
+    assert commands.dtype == np.float32
+    actions[0, 9] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        decode({"actions": actions})
+
+
 @pytest.mark.parametrize("num_frames", [1, 3])
 @pytest.mark.parametrize("image_dtype", [np.uint8, np.float32])
 def test_short_memory_dataset_preserves_targets_and_padding(

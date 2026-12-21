@@ -82,3 +82,43 @@ class IsaacLabOutputs(transforms.DataTransformFn):
         # IsaacLab stack-cube expects binary gripper command in {-1, +1}.
         actions[..., -1] = np.sign(actions[..., -1])
         return {"actions": actions}
+
+
+@dataclasses.dataclass(frozen=True)
+class IsaacLabBarInputs(IsaacLabInputs):
+    """Use the two Isaac Lab camera slots for the left and right ZED views."""
+
+    def __call__(self, data: dict) -> dict:
+        inputs = super().__call__(data)
+        state = np.asarray(inputs["state"], dtype=np.float32)
+        if state.shape != (32,):
+            raise ValueError(f"Expected Bar state shape (32,), got {state.shape}")
+        inputs["state"] = state
+        if "actions" in inputs:
+            actions = np.asarray(inputs["actions"], dtype=np.float32)
+            if actions.shape[-1] != 20:
+                raise ValueError(f"Expected 20-D Bar pose labels, got {actions.shape}")
+            inputs["actions"] = actions
+        return inputs
+
+
+@dataclasses.dataclass(frozen=True)
+class IsaacLabBarOutputs(transforms.DataTransformFn):
+    """Decode two absolute xyz/rot6d/grip poses into Isaac Lab xyz/wxyz/grip."""
+
+    def __call__(self, data: dict) -> dict:
+        from rlinf.utils.rot6d import rot6d_to_quat_xyzw
+
+        # The model pads the 20 supervised coordinates to 32.
+        actions = np.asarray(data["actions"], dtype=np.float32)[..., :20]
+        if actions.shape[-1] != 20 or not np.isfinite(actions).all():
+            raise ValueError(
+                f"Expected 20 finite Bar pose coordinates, got {actions.shape}"
+            )
+        arms = actions.reshape(*actions.shape[:-1], 2, 10)
+        xyzw = rot6d_to_quat_xyzw(arms[..., 3:9])
+        gripper = np.where(arms[..., 9:] >= 0, 1.0, -1.0).astype(np.float32)
+        commands = np.concatenate(
+            (arms[..., :3], xyzw[..., [3, 0, 1, 2]], gripper), axis=-1
+        )
+        return {"actions": commands.reshape(*actions.shape[:-1], 16)}
