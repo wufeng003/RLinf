@@ -64,7 +64,7 @@ actor:
       torch_compile: false
       paligemma_variant: gemma_2b_lora
       action_expert_variant: gemma_300m_lora
-      action_expert_attn_rank: 64
+      action_expert_attn_rank: 32
       action_expert_ffn_rank: 32
       action_expert_alpha_follows_rank: true
     openpi_data:
