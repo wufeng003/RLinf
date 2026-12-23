@@ -256,6 +256,9 @@ class RTCEnvWorker(EnvWorker):
         )
         return self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
 
+    def _on_rtc_episode_end(self, result: dict[str, Any]) -> None:
+        """Let a task archive one completed episode after the video is flushed."""
+
     def evaluate(self, input_channel: Channel, rollout_channel: Channel):
         """Run real-time-control evaluation.
 
@@ -304,6 +307,8 @@ class RTCEnvWorker(EnvWorker):
             else:
                 delay_buffer = deque([initial_delay_steps], maxlen=delay_buffer_size)
 
+            started = time.monotonic()
+            handoffs = []
             self.send_rtc_request(
                 rollout_channel,
                 RTCRequest(
@@ -328,7 +333,7 @@ class RTCEnvWorker(EnvWorker):
                 )
             pending_rtc_response = None
             request_start_step = 0
-            replan_count = handoff_count = wait_count = 0
+            replan_count = wait_count = 0
             wait_seconds = 0.0
 
             next_tick = time.monotonic()
@@ -362,9 +367,11 @@ class RTCEnvWorker(EnvWorker):
                     current_chunk_index = observed_delay_steps
                     pending_rtc_response = None
                     chunk_id = rtc_response.chunk_id
+                    handoffs.append(
+                        {"step": episode_step, "delay_steps": observed_delay_steps}
+                    )
                     if schedule:
                         schedule.switched(episode_step)
-                        handoff_count += 1
                     else:
                         delay_buffer.append(observed_delay_steps)
 
@@ -404,8 +411,7 @@ class RTCEnvWorker(EnvWorker):
                         input_channel, mode="eval", async_op=True
                     )
                     request_start_step = episode_step
-                    if schedule:
-                        replan_count += 1
+                    replan_count += 1
 
                 action_index = current_chunk_index
                 if action_index >= current_chunk_len:
@@ -442,7 +448,7 @@ class RTCEnvWorker(EnvWorker):
             if schedule:
                 for key, value in (
                     ("rtc_replans", replan_count),
-                    ("rtc_handoffs", handoff_count),
+                    ("rtc_handoffs", len(handoffs)),
                     ("rtc_chunk_waits", wait_count),
                     ("rtc_chunk_wait_seconds", wait_seconds),
                 ):
@@ -464,7 +470,29 @@ class RTCEnvWorker(EnvWorker):
                 for key in existing_keys:
                     value = default_values.get(key, 0.0)
                     eval_metrics[key].append(torch.tensor([value], dtype=torch.float32))
+            if episode_success:
+                reason = "success"
+            elif not episode_done or episode_step >= max_eval_steps:
+                reason = "horizon"
+            elif env_output.terminations.any():
+                reason = "terminated"
+            else:
+                reason = "truncated"
+            elapsed = time.monotonic() - started
             self.finish_rollout(mode="eval")
+            self._on_rtc_episode_end(
+                {
+                    "rollout": eval_rollout_epoch,
+                    "success": episode_success,
+                    "reason": reason,
+                    "steps": episode_step,
+                    "inferences": 1 + replan_count,
+                    "rtc_handoffs": handoffs,
+                    "chunk_waits": wait_count,
+                    "chunk_wait_seconds": wait_seconds,
+                    "elapsed_seconds": elapsed,
+                }
+            )
             if stop_eval_on_success and episode_success:
                 break
 

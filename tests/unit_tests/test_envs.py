@@ -773,7 +773,16 @@ def test_rtc_rejects_invalid_schedule(settings, error):
 
 
 def _run_rtc_eval(
-    mode, latency, *, length=6, horizon=12, done_at=10, episodes=1, replan=2, delay=2
+    mode,
+    latency,
+    *,
+    length=6,
+    horizon=12,
+    done_at=10,
+    episodes=1,
+    replan=2,
+    delay=2,
+    on_episode=None,
 ):
     """Run the worker against a simulator and a channel timed in control steps."""
     from types import SimpleNamespace
@@ -844,6 +853,8 @@ def _run_rtc_eval(
         rtc.update(replan_steps=replan, expected_delay_steps=delay)
     env_cfg = _env("isaaclab", 1, max_steps_per_rollout_epoch=horizon, auto_reset=True)
     worker = object.__new__(RTCEnvWorker)
+    if on_episode is not None:
+        worker._on_rtc_episode_end = on_episode
     worker.cfg = OmegaConf.create(
         {
             "runner": {"rtc": rtc},
@@ -904,9 +915,15 @@ def test_rtc_worker_schedules_async_responses(mode, latency, actions, starts, wa
 
 
 def test_openpi_rtc_counts_from_late_handoff_and_skips_final_request():
+    results = []
     actions, replans, metrics = _run_rtc_eval(
-        "openpi", 3, length=12, horizon=14, done_at=None
+        "openpi", 3, length=12, horizon=14, done_at=None, on_episode=results.append
     )
+    assert results[0]["reason"] == "horizon"
+    assert results[0]["rtc_handoffs"] == [
+        {"step": 5, "delay_steps": 3},
+        {"step": 10, "delay_steps": 3},
+    ]
     assert [(step, req.executed_horizon) for step, req in replans] == [(2, 2), (7, 5)]
     assert actions[5] == 103 and actions[10] == 203
     assert metrics["rtc_handoffs"].tolist() == [2]
@@ -915,7 +932,16 @@ def test_openpi_rtc_counts_from_late_handoff_and_skips_final_request():
 
 
 def test_openpi_rtc_drains_pending_and_restarts_each_episode():
-    actions, replans, metrics = _run_rtc_eval("openpi", 100, done_at=3, episodes=2)
+    results = []
+    actions, replans, metrics = _run_rtc_eval(
+        "openpi", 100, done_at=3, episodes=2, on_episode=results.append
+    )
+    assert [row["rollout"] for row in results] == [0, 1]
+    for row in results:
+        assert row["reason"] == "terminated"
+        assert row["steps"] == 3
+        assert row["inferences"] == 2
+        assert row["rtc_handoffs"] == []
     assert actions == [0, 1, 2] * 2
     assert [(step, req.chunk_id) for step, req in replans] == [(2, 1), (2, 1)]
     assert metrics["rtc_replans"].tolist() == [1, 1]
