@@ -34,8 +34,14 @@ args=("rollout.model.model_path=\"$model\"" "rollout.model.openpi_data.norm_stat
       env.eval.video_cfg.save_video=true runner.rtc.schedule_mode=openpi
       runner.rtc.replan_steps=5 runner.rtc.expected_delay_steps=5
       rollout.model.openpi.rtc_guidance_mode=vjp)
+# Count the first episode separately, keeping the same rollout worker alive.
+case "$mode" in
+    all|check) args+=(env.eval.rollout_epoch=101 +runner.bar_warmup=true env.eval.init_params.headless=false) ;;
+    warmup) args+=(env.eval.rollout_epoch=1 +runner.bar_warmup=true env.eval.init_params.headless=true) ;;
+    eval) args+=(env.eval.rollout_epoch=100 +runner.bar_warmup=false env.eval.init_params.headless=false) ;;
+esac
 if [[ $mode == check ]]; then
-    exec bash ./run_bar_rtc.sh "${args[@]}" env.eval.rollout_epoch=100 env.eval.init_params.headless=false --cfg job --resolve
+    exec bash ./run_bar_rtc.sh "${args[@]}" --cfg job --resolve
 fi
 mkdir -p "$HOME/rlinf_runs"
 job=$(mktemp -d "$HOME/rlinf_runs/bar$step-$(date +%Y%m%d-%H%M%S)-XXXX")
@@ -49,15 +55,6 @@ systemd-run --user "${env_args[@]}" --unit="${job##*/}" --property="WorkingDirec
     --setenv="CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}" --setenv="RAY_memory_usage_threshold=${RAY_memory_usage_threshold:-0.99}" \
     --setenv="SAVE_ATTENTION=${SAVE_ATTENTION:-true}" --setenv="EVAL_ROOT=${EVAL_ROOT:-/model/eval_results/rlinf_eval}" \
     --property="StandardOutput=append:$job/run.log" --property="StandardError=append:$job/run.log" \
-    /bin/bash -ec '
-        mode=$1
-        shift
-        if [[ $mode != eval ]]; then
-            bash ./run_bar_rtc.sh "$@" env.eval.rollout_epoch=1 env.eval.init_params.headless=true
-        fi
-        if [[ $mode != warmup ]]; then
-            bash ./run_bar_rtc.sh "$@" env.eval.rollout_epoch=100 env.eval.init_params.headless=false
-        fi
-    ' bar-eval "$mode" "${args[@]}"
+    /bin/bash ./run_bar_rtc.sh "${args[@]}"
 echo "运行日志 $job/run.log"
 echo "查看进度  tail -f $job/run.log"
