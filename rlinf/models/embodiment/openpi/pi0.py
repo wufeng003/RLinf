@@ -90,6 +90,18 @@ def posemb_sincos(
     )
 
 
+def compile_sft_blocks(module: nn.Module) -> int:
+    """Compile repeated SFT forwards and their backward graphs before FSDP wrapping."""
+    targets = (gemma.Attention, gemma.FeedForward, gemma.RMSNorm, siglip.Encoder1DBlock)
+    count = 0
+    for block in module.modules():
+        if isinstance(block, targets):
+            # Keep module identities and state dict keys intact for FSDP and export.
+            block.forward = torch.compile(block.forward, fullgraph=True, dynamic=False)
+            count += 1
+    return count
+
+
 class Pi0(model.BaseModel):
     """Pi0 flow-matching model: network assembly plus RLinf SFT forward."""
 

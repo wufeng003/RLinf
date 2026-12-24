@@ -4419,6 +4419,29 @@ def test_npu_flash_attention_cache_preserves_gradients_and_mask_updates(
             torch.testing.assert_close(gradients[1][name], expected, rtol=0, atol=0)
 
 
+def test_openpi_sft_block_compilation_preserves_weights_and_gradients():
+    from rlinf.models.embodiment.openpi.modules.gemma import RMSNorm
+    from rlinf.models.embodiment.openpi.pi0 import compile_sft_blocks
+
+    norm = RMSNorm(8)
+    other = RMSNorm(8)
+    model = torch.nn.ModuleList([norm, torch.nn.Linear(8, 8)])
+    names = list(model.state_dict())
+    x = torch.randn(2, 8, requires_grad=True)
+
+    def run():
+        y, _ = norm(x)
+        return y, torch.autograd.grad(y.sum(), (x, norm.scale))
+
+    expected, grads = run()
+    assert compile_sft_blocks(model) == 1
+    actual, compiled_grads = run()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(compiled_grads, grads)
+    assert list(model.state_dict()) == names
+    assert other.forward == RMSNorm.forward.__get__(other)
+
+
 def test_openpi_kernels_compile_only_where_inductor_can_run(monkeypatch):
     # OpenPI's fused kernels go through Inductor, which needs Triton. Ascend and
     # MUSA venvs have none, and compiling there used to fail at the first
