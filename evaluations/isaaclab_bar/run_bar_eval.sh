@@ -1,24 +1,35 @@
 #!/usr/bin/env bash
 # Local RLinf Bar evaluation, using the checkpoint and statistics from one run.
 set -euo pipefail
-# BAR_RUN=/path/to/training-run bash evaluations/isaaclab_bar/run_bar_eval.sh 40000 all
+cd -- "$(dirname -- "$0")"
 step=${1:-40000}
 mode=${2:-all}
-run=${BAR_RUN:?Set BAR_RUN to the training directory containing norm_stats.json and bar_pi05_lora/}
-run=$(realpath -- "$run")
-cd -- "$(dirname -- "$0")"
-model="$run/bar_pi05_lora/checkpoints/global_step_$step"
-stats="$run/norm_stats.json"
 if [[ ! $step =~ ^[0-9]+$ || ! $mode =~ ^(all|warmup|eval|check)$ || $# -gt 2 ]]; then
     echo "Usage: bash run_bar_eval.sh [step] [all|warmup|eval|check]" >&2
     exit 2
 fi
+base=${CHECKPOINT_BASE_DIR:-/model/checkpoints/rlinf_pi05_isaaclab_bar_lora}
+exp=${EXP_NAME:-一百条数据八万步/关闭几何增强和颜色增强/att-r32-a32_ffn-r32-a32}
+run=${BAR_RUN:-"$base/$exp"}
+run=$(realpath -ms -- "$run")
+model="$run/checkpoints/global_step_$step"
+if [[ ! -d "$run/checkpoints" && -d "$run/bar_pi05_lora/checkpoints" ]]; then
+    model="$run/bar_pi05_lora/checkpoints/global_step_$step"
+fi
+stats="$run/norm_stats.json"
 for file in "$model/actor/model_state_dict/full_weights.pt" "$stats"; do
     [[ -s "$file" && -r "$file" ]] || { echo "无法读取 $file" >&2; exit 1; }
 done
+flags=()
+if [[ $model =~ /att-r([0-9]+)-a([0-9]+)_ffn-r([0-9]+)-a([0-9]+)(/|_|$) ]]; then
+    flags=("rollout.model.openpi.action_expert_attn_rank=${BASH_REMATCH[1]}"
+           "rollout.model.openpi.action_expert_attn_alpha=${BASH_REMATCH[2]}"
+           "rollout.model.openpi.action_expert_ffn_rank=${BASH_REMATCH[3]}"
+           "rollout.model.openpi.action_expert_ffn_alpha=${BASH_REMATCH[4]}")
+fi
 echo "权重 $model"
 echo "归一化文件 $stats"
-args=("rollout.model.model_path=$model" "rollout.model.openpi_data.norm_stats_path=$stats"
+args=("rollout.model.model_path=\"$model\"" "rollout.model.openpi_data.norm_stats_path=\"$stats\"" "${flags[@]}"
       env.eval.seed=5 env.eval.max_episode_steps=300 env.eval.max_steps_per_rollout_epoch=300
       env.eval.video_cfg.save_video=true runner.rtc.schedule_mode=openpi
       runner.rtc.replan_steps=5 runner.rtc.expected_delay_steps=5
