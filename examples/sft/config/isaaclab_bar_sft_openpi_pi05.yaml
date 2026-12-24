@@ -91,7 +91,7 @@ actor:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
     use_orig_params: True
-    gradient_checkpointing: True
+    gradient_checkpointing: false
     mixed_precision:
       param_dtype: bf16
       reduce_dtype: fp32
