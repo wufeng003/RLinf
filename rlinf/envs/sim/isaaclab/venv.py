@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import signal
+import warnings
 from multiprocessing.connection import Connection
 
 import torch
@@ -32,6 +34,7 @@ def _torch_worker(
     env_fn = env_fn_wrapper.x
     isaac_env, sim_app = env_fn()
     device = isaac_env.device
+    child_remote.send(device)
     try:
         while True:
             try:
@@ -57,8 +60,6 @@ def _torch_worker(
                 child_remote.close()
                 sim_app.close()
                 break
-            elif cmd == "device":
-                child_remote.send(isaac_env.device)
             else:
                 child_remote.close()
                 raise NotImplementedError
@@ -75,23 +76,42 @@ class SubProcIsaacLabEnv:
     def __init__(self, env_fn):
         mp.set_start_method("spawn", force=True)
         ctx = mp.get_context("spawn")
-        self.parent_remote, self.child_remote = ctx.Pipe(duplex=True)
         self.action_queue = ctx.Queue()
         self.obs_queue = ctx.Queue()
         self.reset_idx = ctx.Queue()
-        args = (
-            self.child_remote,
-            self.parent_remote,
-            CloudpickleWrapper(env_fn),
-            self.action_queue,
-            self.obs_queue,
-            self.reset_idx,
-        )
-        self.isaac_lab_process = ctx.Process(
-            target=_torch_worker, args=args, daemon=True
-        )
-        self.isaac_lab_process.start()
-        self.child_remote.close()
+        # Wait on the pipe before reset. A dead worker cannot wake obs_queue.get().
+        for attempt in range(2):
+            self.parent_remote, child_remote = ctx.Pipe()
+            self.isaac_lab_process = ctx.Process(
+                target=_torch_worker,
+                args=(
+                    child_remote,
+                    self.parent_remote,
+                    CloudpickleWrapper(env_fn),
+                    self.action_queue,
+                    self.obs_queue,
+                    self.reset_idx,
+                ),
+                daemon=True,
+            )
+            self.isaac_lab_process.start()
+            child_remote.close()
+            try:
+                self._device = self.parent_remote.recv()
+                break
+            except (EOFError, ConnectionResetError) as exc:
+                self.parent_remote.close()
+                self.isaac_lab_process.join()
+                code = self.isaac_lab_process.exitcode
+                if attempt or code != -signal.SIGSEGV:
+                    raise RuntimeError(
+                        f"Isaac Sim exited before initialization (exit code {code})"
+                    ) from exc
+                warnings.warn(
+                    "Isaac Sim received SIGSEGV during startup, retrying once",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
     def reset(self, seed=None, env_ids=None):
         self.parent_remote.send("reset")
@@ -114,5 +134,4 @@ class SubProcIsaacLabEnv:
         self.isaac_lab_process.terminate()
 
     def device(self):
-        self.parent_remote.send("device")
-        return self.parent_remote.recv()
+        return self._device
