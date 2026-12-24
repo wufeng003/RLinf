@@ -315,6 +315,14 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     _freeze_after_load(model, task)
     _apply_openpi_param_dtypes(model, target_dtype)
 
+    if task == "sft" and model_cfg.get("compile_sft_blocks", False):
+        from rlinf.models.embodiment.openpi.pi0 import compile_sft_blocks
+
+        count = compile_sft_blocks(model)
+        logger.info(
+            "openpi[sft]: enabled torch.compile for %d Gemma and SigLIP blocks", count
+        )
+
     n_params = sum(param.numel() for param in model.parameters())
     source = full_weights_path if full_weights_path is not None else safetensors_path
     logger.info(

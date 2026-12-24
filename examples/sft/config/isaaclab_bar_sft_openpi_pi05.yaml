@@ -66,6 +66,7 @@ actor:
       image_augmentation: false
       embed_dtype: bf16
       torch_compile: false
+      compile_sft_blocks: false  # Compile Gemma and SigLIP blocks independently of kernel compilation.
       paligemma_variant: gemma_2b_lora
       action_expert_variant: gemma_300m_lora
       action_expert_attn_rank: 32
