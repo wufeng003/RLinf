@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import inspect
+import json
 import math
 import os
 import subprocess
@@ -43,6 +44,7 @@ from rlinf.algorithms.utils import (
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.utils.distributed import balance_rollout_groups
+from rlinf.utils.loss_history import LossHistory
 from rlinf.utils.metric_utils import (
     VersionedTrajectoryRecord,
     aggregate_agent_metrics,
@@ -2174,3 +2176,24 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
         nprocs=2,
         join=True,
     )
+
+
+def test_sft_loss_history(tmp_path):
+    history = LossHistory(tmp_path, restored_step=0, window=100)
+    path = tmp_path / "loss_history.jsonl"
+    for step in range(1, 100):
+        history.update(step, step, final=False)
+    assert not path.exists()
+    history.update(100, 100, final=False, validation_loss=0.5)
+    history.update(101, 3, final=True)
+
+    resumed = LossHistory(tmp_path, restored_step=100, window=100)
+    resumed.update(101, 4, final=False)
+    resumed.update(102, 2, final=True)
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [
+        {"step": 100, "train_loss": 50.5, "validation_loss": 0.5},
+        {"step": 102, "train_loss": 3.0},
+    ]
+    pytest.importorskip("matplotlib")
+    resumed.save_plot()
+    assert (tmp_path / "loss_curves.png").read_bytes().startswith(b"\x89PNG")

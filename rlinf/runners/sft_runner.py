@@ -14,6 +14,7 @@
 
 import logging
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
 from omegaconf.dictconfig import DictConfig
@@ -22,6 +23,7 @@ from tqdm import tqdm
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
+from rlinf.utils.loss_history import LossHistory
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import EarlyStopController, check_progress
 
@@ -77,6 +79,16 @@ class SFTRunner:
 
     def run(self) -> None:
         start_step = self.global_step
+        window = self.cfg.runner.logger.get("loss_window", 0)
+        history = (
+            LossHistory(
+                Path(self.metric_logger.log_path),
+                restored_step=start_step,
+                window=window,
+            )
+            if window > 0
+            else None
+        )
         global_pbar = tqdm(
             initial=start_step,
             total=self.max_steps,
@@ -92,6 +104,12 @@ class SFTRunner:
                 actor_handle: Handle = self.actor.run_training()
                 actor_metrics = actor_handle.wait()
 
+                merged_actor_metrics = {}
+                # get the merged actor metrics from all ranks
+                for metrics in actor_metrics:
+                    for k, v in metrics.items():
+                        if k not in merged_actor_metrics:
+                            merged_actor_metrics[k] = v
                 self.global_step += 1
 
                 eval_model, save_model, _ = check_progress(
@@ -104,32 +122,40 @@ class SFTRunner:
                     save_start_step=self.cfg.runner.get("save_start_step", 0),
                 )
 
-                if save_model:
+                if save_model and history is None:
                     self._save_checkpoint()
 
                 should_stop = False
+                best_val_acc_improved = False
+                validation_loss = None
                 if eval_model:
                     eval_handle: Handle = self.actor.run_eval()
                     eval_metrics = eval_handle.wait()
 
+                    validation_loss = eval_metrics[0].get(
+                        "val_loss", eval_metrics[0].get("loss")
+                    )
                     if self.early_stop is not None:
                         should_stop, best_val_acc_improved = self.early_stop.update(
                             eval_metrics[0]
                         )
-                        if best_val_acc_improved:
-                            self._save_checkpoint(is_best=True)
+                if history is not None:
+                    history.update(
+                        self.global_step,
+                        merged_actor_metrics["loss"],
+                        final=should_stop or self.global_step == self.max_steps,
+                        validation_loss=validation_loss,
+                    )
+                    if save_model:
+                        self._save_checkpoint()
+                if best_val_acc_improved:
+                    self._save_checkpoint(is_best=True)
 
             time_metrics = self.timer.consume_durations()
             time_metrics["training"] = actor_handle.consume_duration()
             if eval_model:
                 time_metrics["evaluate"] = eval_handle.consume_duration()
             time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-            merged_actor_metrics = {}
-            # get the merged actor metrics from all ranks
-            for metrics in actor_metrics:
-                for k, v in metrics.items():
-                    if k not in merged_actor_metrics:
-                        merged_actor_metrics[k] = v
             training_metrics = {
                 f"train/{k}": v for k, v in merged_actor_metrics.items()
             }
@@ -154,6 +180,8 @@ class SFTRunner:
                 f"Early stopping triggered! Best val_acc: {self.early_stop.best_val_acc:.4f}"
             )
         self.metric_logger.finish()
+        if history is not None:
+            history.save_plot()
 
     def run_eval(self) -> None:
         with self.timer("evaluate"):

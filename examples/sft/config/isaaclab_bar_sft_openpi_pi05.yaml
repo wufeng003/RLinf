@@ -26,6 +26,7 @@ runner:
     project_name: rlinf
     experiment_name: "isaaclab_bar_pi05_lora"
     logger_backends: ["tensorboard"]
+    loss_window: 100  # Average training loss over 100 steps per point.
 
   max_epochs: 100
   max_steps: 80000
