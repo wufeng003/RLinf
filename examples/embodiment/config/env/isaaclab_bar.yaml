@@ -18,6 +18,7 @@ video_cfg:
 
 init_params:
   id: Bar
+  headless: true
   num_envs: null
   max_episode_steps: ${..max_episode_steps}
   task_description: "Pick up the bar and insert it into the slot"

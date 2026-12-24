@@ -33,11 +33,25 @@ class IsaaclabBarEnv(IsaaclabBaseEnv):
     def _make_env_function(self) -> Callable:
         task_id, num_envs, seed = self.isaaclab_env_id, self.num_envs, self.seed
 
+        headless = self.cfg.init_params.get("headless", True)
+        if not isinstance(headless, bool):
+            raise ValueError("Bar init_params.headless must be true or false.")
+        if not headless and not os.environ.get("DISPLAY"):
+            raise RuntimeError(
+                "Bar GUI requires DISPLAY. Start from a desktop terminal or set "
+                "env.eval.init_params.headless=true."
+            )
+
         def make_env() -> tuple[gym.Env, Any]:
-            os.environ.pop("DISPLAY", None)
+            if headless:
+                os.environ.pop("DISPLAY", None)
+            else:
+                # Isaac Lab otherwise lets inherited settings force headless mode.
+                os.environ["HEADLESS"] = "0"
+                os.environ["LIVESTREAM"] = "0"
             from isaaclab.app import AppLauncher
 
-            app = AppLauncher(headless=True, enable_cameras=True).app
+            app = AppLauncher(headless=headless, enable_cameras=True).app
             from isaaclab.managers import RewardTermCfg
             from isaaclab_tasks.utils import parse_env_cfg
 

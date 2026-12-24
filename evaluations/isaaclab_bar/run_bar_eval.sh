@@ -35,12 +35,12 @@ args=("rollout.model.model_path=\"$model\"" "rollout.model.openpi_data.norm_stat
       runner.rtc.replan_steps=5 runner.rtc.expected_delay_steps=5
       rollout.model.openpi.rtc_guidance_mode=vjp)
 if [[ $mode == check ]]; then
-    exec bash ./run_bar_rtc.sh "${args[@]}" env.eval.rollout_epoch=100 --cfg job --resolve
+    exec bash ./run_bar_rtc.sh "${args[@]}" env.eval.rollout_epoch=100 env.eval.init_params.headless=false --cfg job --resolve
 fi
 mkdir -p "$HOME/rlinf_runs"
 job=$(mktemp -d "$HOME/rlinf_runs/bar$step-$(date +%Y%m%d-%H%M%S)-XXXX")
 env_args=()
-for key in OPENPI_ROOT RLINF_VENV BAR_ISAAC_ROOT BAR_ISAAC_PYTHON ISAAC_ASSET_ROOT; do
+for key in OPENPI_ROOT RLINF_VENV BAR_ISAAC_ROOT BAR_ISAAC_PYTHON ISAAC_ASSET_ROOT DISPLAY XAUTHORITY XDG_RUNTIME_DIR; do
     if [[ -n ${!key:-} ]]; then
         env_args+=("--setenv=$key=${!key}")
     fi
@@ -53,10 +53,10 @@ systemd-run --user "${env_args[@]}" --unit="${job##*/}" --property="WorkingDirec
         mode=$1
         shift
         if [[ $mode != eval ]]; then
-            bash ./run_bar_rtc.sh "$@" env.eval.rollout_epoch=1
+            bash ./run_bar_rtc.sh "$@" env.eval.rollout_epoch=1 env.eval.init_params.headless=true
         fi
         if [[ $mode != warmup ]]; then
-            bash ./run_bar_rtc.sh "$@" env.eval.rollout_epoch=100
+            bash ./run_bar_rtc.sh "$@" env.eval.rollout_epoch=100 env.eval.init_params.headless=false
         fi
     ' bar-eval "$mode" "${args[@]}"
 echo "运行日志 $job/run.log"

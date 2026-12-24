@@ -177,7 +177,7 @@ def _prepare_runs(cfg):
             "save_video": env.video_cfg.save_video,
             "save_attention": runner.bar_attention,
             "attention_write_mode": "async" if runner.bar_attention else "disabled",
-            "headless": True,
+            "headless": env.init_params.get("headless", True),
             "attention_run_id": run_id,
             "server_metadata": {
                 "backend": "RLinf",
