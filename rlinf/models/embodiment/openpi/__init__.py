@@ -190,6 +190,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 OmegaConf.select(model_cfg, "sample_compile", default=False)
             ),
             rtc_enabled=bool(OmegaConf.select(model_cfg, "rtc_enabled", default=False)),
+            rtc_compile_vjp=bool(
+                OmegaConf.select(model_cfg, "rtc_compile_vjp", default=False)
+            ),
             rtc_guidance_mode=str(
                 OmegaConf.select(model_cfg, "rtc_guidance_mode", default="approx")
             ),

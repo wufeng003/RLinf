@@ -44,6 +44,7 @@ class Pi0Eval(EnvIO, Pi0):
         eval_seed: int | None = None,
         sample_compile: bool = False,
         rtc_enabled: bool = False,
+        rtc_compile_vjp: bool = False,
         rtc_guidance_mode: str = "approx",
         rtc_guidance_clip: float = 5.0,
     ):
@@ -68,6 +69,10 @@ class Pi0Eval(EnvIO, Pi0):
                 self.sample_actions, mode="max-autotune"
             )
         self.rtc_enabled = rtc_enabled
+        self.rtc_compile_vjp = rtc_compile_vjp
+        if rtc_enabled and rtc_compile_vjp and rtc_guidance_mode == "vjp":
+            # The VJP needs gradients only with respect to noisy actions.
+            self.requires_grad_(False)
         self.rtc_guidance_mode = rtc_guidance_mode
         self.rtc_guidance_clip = rtc_guidance_clip
 
@@ -182,6 +187,7 @@ class Pi0Eval(EnvIO, Pi0):
             rng=rng,
             guidance_clip=self.rtc_guidance_clip,
             guidance_mode=self.rtc_guidance_mode,
+            compile_vjp=self.rtc_compile_vjp,
         )
         actions = self.decode_actions(model_actions, observation.state)
         B = actions.shape[0]

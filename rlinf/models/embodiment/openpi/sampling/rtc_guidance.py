@@ -85,6 +85,17 @@ def build_rtc_target_and_mask(
     return target, mask
 
 
+@torch.compile(fullgraph=True, dynamic=False)
+def _compiled_endpoint(
+    velocity: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+    time: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compile the denoiser and its input backward graph with AOTAutograd."""
+    v = velocity(x).float()
+    return x - time * v, v.detach()
+
+
 @torch.enable_grad()
 def _vjp_velocity(
     velocity: Callable[[torch.Tensor], torch.Tensor],
@@ -93,11 +104,17 @@ def _vjp_velocity(
     target: torch.Tensor,
     mask: torch.Tensor,
     cap: float,
+    *,
+    compiled_time: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pull back the weighted endpoint error to the current noisy actions."""
     x = x.detach().requires_grad_(True)
-    v = velocity(x).float()
-    endpoint = x - noise_time * v
+    if compiled_time is None:
+        v = velocity(x).float()
+        endpoint = x - noise_time * v
+    else:
+        # A tensor timestep lets all denoising steps reuse one graph.
+        endpoint, v = _compiled_endpoint(velocity, x, compiled_time)
     error = (target - endpoint.detach()) * mask
     (correction,) = torch.autograd.grad(endpoint, x, grad_outputs=error)
     signal_time = 1.0 - noise_time
@@ -117,6 +134,7 @@ def sample_actions_with_rtc_guidance(
     rng: torch.Generator | None = None,
     guidance_clip: float = 5.0,
     guidance_mode: str = "approx",
+    compile_vjp: bool = False,
 ) -> torch.Tensor:
     """Euler ODE sampling with overlap guidance against the previous chunk."""
     if guidance_mode not in ("approx", "vjp"):
@@ -173,6 +191,7 @@ def sample_actions_with_rtc_guidance(
                     target,
                     mask,
                     guidance_clip,
+                    compiled_time=time[:, None, None] if compile_vjp else None,
                 )
             x_t = x_t - v / num_steps
         return x_t

@@ -68,7 +68,8 @@ rollout:
       action_expert_attn_alpha: 32.0
       action_expert_ffn_alpha: 32.0
       train_lora_only: true
-      torch_compile: false
+      torch_compile: true
+      rtc_compile_vjp: true
       image_augmentation: false
       rtc_enabled: true
       rtc_guidance_mode: vjp

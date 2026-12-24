@@ -666,7 +666,7 @@ class Module(nn.Module):
         else:
             layer_kv_caches = (
                 list(kv_cache)
-                if isinstance(kv_cache, list | tuple)
+                if isinstance(kv_cache, (list, tuple))
                 else [kv_cache] * len(self.layers)
             )
 

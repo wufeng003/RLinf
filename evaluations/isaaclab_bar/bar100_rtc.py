@@ -47,8 +47,11 @@ class AttentionCapture:
     """Reconstruct mean attention from layer 18's final suffix query and full cached keys."""
 
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.images = []
-        self.count = 0
+        self.q = self.keys = None
 
     def image(self, module, args):
         self.images.append(args[0].detach())
@@ -61,9 +64,8 @@ class AttentionCapture:
         xs, positions, mask, cache = args
         if xs[1] is None or cache is None:
             return
-        self.count += 1
-        if self.count != 10:
-            return
+        # Overwrite each step so only the last suffix survives. A Python step
+        # counter inside the compiled graph would trigger recompilation.
         self.positions = positions.detach()
         self.mask = mask.detach()
         self.keys = output[1][0].detach()
@@ -73,8 +75,8 @@ class AttentionCapture:
         """Materialize the captured tensors after publishing the action response."""
         from rlinf.models.embodiment.openpi.modules import gemma, model
 
-        if len(self.images) != 3 or self.count != 10:
-            raise ValueError("热力图需要 3 个相机槽和 10 次去噪。")
+        if len(self.images) != 3 or self.q is None or self.keys is None:
+            raise ValueError("热力图需要 3 个相机槽和最后一次去噪的注意力数据。")
         positions, mask = self.positions, self.mask
         rope = (
             gemma._apply_rope_pytorch
@@ -223,9 +225,22 @@ class BarRollout(RTCMultiStepRolloutWorker):
         self._bar_output = output_channel
         self._writes = []
         # One writer preserves prediction order and owns the recorder's counter.
-        with ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="bar-heatmaps"
-        ) as self._writer:
+        with (
+            ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="bar-heatmaps"
+            ) as self._writer,
+            ExitStack() as hooks,
+        ):
+            # Stable hook identities allow warmup and evaluation to share the graph.
+            self._capture = AttentionCapture()
+            attn = self.hf_model.llm.layers[17].attn
+            hooks.enter_context(
+                self.hf_model.img.register_forward_pre_hook(self._capture.image)
+            )
+            hooks.enter_context(
+                attn.q_proj[1].register_forward_hook(self._capture.query)
+            )
+            hooks.enter_context(attn.register_forward_hook(self._capture.attention))
             result = await super().evaluate(input_channel, output_channel)
             self._flush_predictions()
             return result
@@ -252,15 +267,9 @@ class BarRollout(RTCMultiStepRolloutWorker):
             return super()._predict_rtc(rtc_request)
         episode, step = rtc_request.obs.pop("_bar_frame")
         run, index = _episode(self.cfg, episode)
-        capture = AttentionCapture()
-        attn = self.hf_model.llm.layers[17].attn
-        with ExitStack() as stack:
-            stack.enter_context(
-                self.hf_model.img.register_forward_pre_hook(capture.image)
-            )
-            stack.enter_context(attn.q_proj[1].register_forward_hook(capture.query))
-            stack.enter_context(attn.register_forward_hook(capture.attention))
-            response = super()._predict_rtc(rtc_request)
+        capture = self._capture
+        capture.reset()
+        response = super()._predict_rtc(rtc_request)
         ctx = {
             "run_id": run.run_id,
             "rollout": index + 1,
