@@ -12,7 +12,6 @@ from pathlib import Path
 import time
 import uuid
 
-import imageio.v2 as imageio
 import numpy as np
 import torch
 
@@ -64,11 +63,13 @@ def _save_attention_files(output_dir: Path, context: dict, files) -> None:
 
 
 def _rollout_archive_category(success: bool | None, intervention_requested: bool) -> str | None:
+    if success is None:
+        return None
     if success is False:
         return "失败"
     if intervention_requested:
         return "人工接管"
-    return "成功" if success is True else None
+    return "成功"
 
 
 def _archive_rollout(

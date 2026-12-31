@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import random
 import sys
@@ -654,7 +655,10 @@ def _evaluate(argv: list[str], *, manual_takeover: bool = False) -> None:
     parser.add_argument("--seed", type=int, default=5)
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
     parser.add_argument("--checkpoint-label", default=None)
-    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--output-dir", type=Path,
+        help="New run directory (default: BAR_DAGGER_ROOT/quest_<timestamp> under /model/dagger_data/bar).",
+    )
     parser.add_argument("--save-video", action="store_true")
     parser.add_argument("--save-expert-hdf5", action="store_true", help="Save full successful Quest rollouts that contain human corrections.")
     parser.add_argument("--save-attention", action="store_true", help="Save attention images beside each rollout video")
@@ -694,7 +698,10 @@ def _evaluate(argv: list[str], *, manual_takeover: bool = False) -> None:
     if args.keep_open and args.headless:
         parser.error("--keep-open requires an interactive window.")
     if args.output_dir is None:
-        parser.error("--output-dir is required.")
+        root = Path(os.environ.get("BAR_DAGGER_ROOT") or "/model/dagger_data/bar")
+        args.output_dir = root / time.strftime("quest_%Y%m%d_%H%M%S")
+    args.output_dir = args.output_dir.expanduser().absolute()
+    LOGGER.info("Bar rollout output: %s", args.output_dir)
     if (
         min(args.num_rollouts, args.horizon, args.replan_steps, args.rtc_delay_steps) < 1
         or not 1 <= args.port <= 65535

@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 
 import h5py
@@ -123,7 +124,7 @@ def main():
     parser.add_argument("--repo-id", help="Local LeRobot dataset ID (namespace/name)")
     parser.add_argument(
         "--output-dir", type=Path,
-        help="Exact LeRobot dataset directory. Defaults to HF_LEROBOT_HOME/<repo-id>.",
+        help="Exact LeRobot dataset directory. Defaults to $HF_LEROBOT_HOME or ~/datasets/lerobot, followed by <repo-id>.",
     )
     parser.add_argument("--min-steps", type=int, default=1, help="Drop contiguous expert segments shorter than this")
     parser.add_argument(
@@ -141,6 +142,7 @@ def main():
         parser.error("--repo-id must have the form namespace/name")
     paths = set()
     for source in args.input:
+        source = source.expanduser()
         if source.is_dir():
             paths.update(path.resolve() for pattern in ("*.hdf5", "*.h5") for path in source.glob(pattern))
         elif source.is_file():
@@ -154,10 +156,10 @@ def main():
     if args.dry_run:
         return
 
-    from lerobot.common.constants import HF_LEROBOT_HOME
     from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
-    output = args.output_dir or (HF_LEROBOT_HOME / args.repo_id)
+    root = Path(os.environ.get("HF_LEROBOT_HOME") or "~/datasets/lerobot")
+    output = (args.output_dir or (root / args.repo_id)).expanduser()
     if output.exists():
         raise FileExistsError(f"Dataset already exists: {output}")
     features = {

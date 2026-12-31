@@ -27,22 +27,26 @@ On the simulation machine, run the Quest bridge in the existing quest-api
 environment. Use the signaling settings file registered for your headset.
 
 ```bash
-TOOLS="$HOME/RLinf/toolkits/standalone_eval_scripts/openpi/bar_dagger"
-python "$TOOLS/quest_bar_bridge.py" --config "$QUEST_CONFIG" \
-  --robot-id qjb-bar --port 18763
+TOOLS="/model/RLinf/toolkits/standalone_eval_scripts/openpi/bar_dagger"
+QUEST_CONFIG="${QUEST_CONFIG:-/model/quest-api/quest/signalingSettings.json}"
+PYTHONPATH="/model/quest-api${PYTHONPATH:+:$PYTHONPATH}" python "$TOOLS/quest_bar_bridge.py" --config "$QUEST_CONFIG" \
+  --port 18763
 ```
 
-In another terminal, use the Isaac Sim Python launcher with the Bar-enabled
-Isaac Lab checkout, assets, and OpenPI client on the usual environment paths.
-Set `OUTPUT_DIR` to a new directory for this rollout batch.
+The local OpenPI RTC server and collector both default to port 8001.
+Set `--port` to match the server if it uses another port. In another terminal,
+use the local Isaac Lab environment. Without `--output-dir`, each batch goes to
+`/model/dagger_data/bar/quest_YYYYMMDD_HHMMSS`. Set `BAR_DAGGER_ROOT` to change
+the parent. Existing run directories are rejected.
 
 ```bash
-TOOLS="$HOME/RLinf/toolkits/standalone_eval_scripts/openpi/bar_dagger"
-"$ISAACSIM_ROOT/python.sh" "$TOOLS/eval_isaaclab_bar_rtc_quest_manual.py" eval \
-  --device=cuda:0 --port=8003 --quest-port=18763 \
+TOOLS="/model/RLinf/toolkits/standalone_eval_scripts/openpi/bar_dagger"
+export ISAAC_ASSET_ROOT="${ISAAC_ASSET_ROOT:-/model/isaacsim_assets/Assets/Isaac/4.5}"
+cd /model/IsaacLab
+"$HOME/miniconda3/envs/isaaclab_wgk/bin/python" "$TOOLS/eval_isaaclab_bar_rtc_quest_manual.py" eval \
+  --device=cuda:0 --port=8001 --quest-port=18763 \
   --num-rollouts=3 --horizon=300 --seed=5 \
-  --save-video --save-attention --save-expert-hdf5 --keep-open \
-  --output-dir="$OUTPUT_DIR"
+  --save-video --save-attention --save-expert-hdf5 --keep-open
 ```
 
 Press **A** on the right controller to request takeover. Once the policy has
@@ -55,18 +59,20 @@ files for the current evaluation.
 `成功/` archives policy-only successes, `失败/` includes failures after human
 takeover, and `人工接管/` archives successful rollouts with a takeover request.
 `expert_hdf5/` contains full recordings of successful rollouts with at least
-one human-controlled step.
+one human-controlled step. Interrupted rollouts stay at the batch root.
 
 ## Convert expert corrections
 
 Use the LeRobot v2.1 dataset environment with h5py and the video encoder. Set
-`HDF5_DIR` to the run's `expert_hdf5` directory and `DATASET_DIR` to the new
-LeRobot dataset directory. Add `--dry-run` to preview counts without writing a
+`HDF5_DIR` to the run's `expert_hdf5` directory. The example creates
+`~/datasets/lerobot/local/bar_quest_expert` unless `HF_LEROBOT_HOME` is set.
+Choose a fresh dataset directory for each export. Add `--dry-run` to preview counts without writing a
 dataset.
 
 ```bash
-TOOLS="$HOME/RLinf/toolkits/standalone_eval_scripts/openpi/bar_dagger"
-python "$TOOLS/convert_bar_expert_hdf5_to_lerobot.py" \
+TOOLS="/model/RLinf/toolkits/standalone_eval_scripts/openpi/bar_dagger"
+DATASET_DIR="${HF_LEROBOT_HOME:-$HOME/datasets/lerobot}/local/bar_quest_expert"
+"$HOME/openpi/.venv/bin/python" "$TOOLS/convert_bar_expert_hdf5_to_lerobot.py" \
   --input "$HDF5_DIR" --repo-id local/bar_quest_expert \
   --output-dir "$DATASET_DIR" --last-correction-only
 ```
