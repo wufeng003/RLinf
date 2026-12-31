@@ -24,21 +24,57 @@ runner:
   logger:
     log_path: ${oc.env:HOME}/rlinf_runs
     project_name: rlinf
-    experiment_name: "isaaclab_bar_pi05_lora"
+    experiment_name: ${data.dagger.presets.${data.dagger.mode}.experiment_name}
     logger_backends: ["tensorboard"]
     loss_window: 100  # Average training loss over 100 steps per point.
 
   max_epochs: 100
-  max_steps: 80000
+  max_steps: ${data.dagger.presets.${data.dagger.mode}.max_steps}
   val_check_interval: -1
-  save_interval: 40000
-  save_start_step: 0  # A positive step anchors the periodic save schedule.
-  save_weights_only: false  # Set true to export only full_weights.pt.
+  save_interval: ${data.dagger.presets.${data.dagger.mode}.save_interval}
+  save_start_step: ${data.dagger.presets.${data.dagger.mode}.save_start_step}
+  save_weights_only: ${data.dagger.presets.${data.dagger.mode}.save_weights_only}
   save_frozen_bf16: true  # Weights-only exports follow Bar RTC precision for frozen Gemma weights.
 
 data:
   train_data_paths: ${oc.env:HOME}/datasets/lerobot/local/isaaclab_bar_100
   num_workers: 0
+  # Change only mode to select a preset. Explicit Hydra overrides still win.
+  dagger:
+    mode: sft  # sft: demonstrations, mixed: 1:1, only: corrections
+    path: ${oc.env:HOME}/datasets/lerobot/local/isaaclab_bar_dagger_100
+    mask_padding: ${data.dagger.presets.${data.dagger.mode}.mask_padding}
+    presets:
+      sft:
+        experiment_name: isaaclab_bar_pi05_lora
+        model_path: ${oc.env:HOME}/.cache/rlinf/pi05_base
+        global_batch_size: 1
+        mask_padding: false
+        max_steps: 80000
+        lr: 2.5e-5
+        min_lr: 2.5e-6
+        lr_warmup_steps: 1000
+        total_training_steps: 30000
+        save_start_step: 0
+        save_interval: 40000
+        save_weights_only: false
+      mixed: &correction
+        experiment_name: isaaclab_bar_pi05_dagger_mixed
+        # Start a fresh optimizer from the D-group SFT weights.
+        model_path: /model/checkpoints/rlinf_pi05_isaaclab_bar_lora/一百条数据八万步/关闭几何增强和颜色增强/三万步学习率衰减/att-r32-a32_ffn-r32-a32_重启_20261225_0159/checkpoints/global_step_50000
+        global_batch_size: 2
+        mask_padding: true
+        max_steps: 1000
+        lr: 2.5e-6
+        min_lr: 2.5e-7
+        lr_warmup_steps: 50
+        total_training_steps: 1000
+        save_start_step: 250
+        save_interval: 250
+        save_weights_only: true
+      only:
+        <<: *correction
+        experiment_name: isaaclab_bar_pi05_dagger_only
 
 algorithm:
   adv_type: gae
@@ -48,12 +84,12 @@ actor:
   training_backend: "fsdp"
   micro_batch_size: 1
   eval_batch_size: 1
-  global_batch_size: 1
+  global_batch_size: ${data.dagger.presets.${data.dagger.mode}.global_batch_size}
   seed: 0
 
   model:
     precision: fp32
-    model_path: ${oc.env:HOME}/.cache/rlinf/pi05_base
+    model_path: ${data.dagger.presets.${data.dagger.mode}.model_path}
     # SFT uses rot6d labels. Only decoded simulator commands have 16 dimensions.
     action_dim: 20
     num_action_chunks: 50
@@ -76,17 +112,17 @@ actor:
       norm_stats_path: ${oc.env:HOME}/openpi/assets/pi05_isaaclab_bar_lora/local/isaaclab_bar_100/norm_stats.json
 
   optim:
-    lr: 2.5e-5
+    lr: ${data.dagger.presets.${data.dagger.mode}.lr}
     adam_beta1: 0.9
     adam_beta2: 0.95
     adam_eps: 1.0e-08
     weight_decay: 1e-10
     clip_grad: 1.0
-    total_training_steps: 30000  # Hold min_lr after decay until runner.max_steps.
-    lr_warmup_steps: 1000
+    total_training_steps: ${data.dagger.presets.${data.dagger.mode}.total_training_steps}
+    lr_warmup_steps: ${data.dagger.presets.${data.dagger.mode}.lr_warmup_steps}
     lr_scheduler: "openpi_cosine"
     num_cycles: 0.5
-    min_lr: 2.5e-6
+    min_lr: ${data.dagger.presets.${data.dagger.mode}.min_lr}
 
   fsdp_config:
     strategy: "fsdp"

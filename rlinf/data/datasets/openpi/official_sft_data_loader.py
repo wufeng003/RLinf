@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 from typing import Any
 
 from omegaconf import OmegaConf
@@ -36,9 +37,11 @@ def build_official_openpi_sft_dataloader(
     eval_dataset: bool = False,
 ) -> tuple[Any, Any]:
     """Build the SFT loader provided by OpenPI for a LeRobot dataset."""
-    del rank
     import openpi.training.data_loader as openpi_data_loader
 
+    dagger = cfg.data.get("dagger") if not eval_dataset else None
+    if dagger and dagger.mode != "sft":
+        return _build_correction_loader(cfg, world_size, rank, data_paths)
     config = build_official_openpi_sft_config(cfg, world_size, data_paths, eval_dataset)
     data_loader = openpi_data_loader.create_data_loader(
         config, framework="pytorch", shuffle=not eval_dataset
@@ -138,3 +141,108 @@ def _validate_openpi_model_shape(model_cfg: Any, openpi_config: Any) -> None:
             f"{model_cfg.openpi.config_name}.model.action_dim="
             f"{official_action_dim}."
         )
+
+
+@dataclasses.dataclass
+class _CorrectionTransform:
+    transform: Any
+
+    def __call__(self, sample: dict) -> dict:
+        # Repacking drops LeRobot metadata. Keep the temporal mask separately.
+        padding = sample["actions_is_pad"]
+        result = self.transform(sample)
+        result["actions_is_pad"] = padding
+        return result
+
+
+@dataclasses.dataclass
+class _CorrectionLoader:
+    batches: Any
+    original: Any | None
+
+    def __len__(self) -> int:
+        # One mixed epoch covers the original dataset once.
+        if self.original is not None:
+            return 2 * get_official_openpi_sft_num_batches(self.original)
+        return len(self.batches.torch_loader)
+
+    def __iter__(self) -> Iterator[Any]:
+        from openpi.models.model import Observation
+
+        original = iter(self.original) if self.original is not None else None
+        for batch in self.batches:
+            if original is not None:
+                yield next(original)
+            yield {
+                "observation": Observation.from_dict(batch),
+                "actions": batch["actions"],
+                "actions_is_pad": batch.get("actions_is_pad"),
+            }
+
+
+def _build_correction_loader(
+    cfg: Any, world_size: int, rank: int, data_paths: Any
+) -> tuple[Any, Any]:
+    from openpi import transforms
+    from openpi.training import data_loader
+    from torch.utils.data import DistributedSampler
+
+    dagger = cfg.data.dagger
+    if dagger.mode not in ("mixed", "only"):
+        raise ValueError(
+            f"Expected dagger.mode sft, mixed or only, got {dagger.mode!r}"
+        )
+    micro = cfg.actor.micro_batch_size
+    original = None
+    if dagger.mode == "mixed":
+        if cfg.actor.global_batch_size % (2 * micro * world_size):
+            raise ValueError(
+                "1:1 sampling requires global_batch_size divisible by "
+                f"2 * micro_batch_size * world_size = {2 * micro * world_size}, "
+                f"got {cfg.actor.global_batch_size}"
+            )
+        base = build_official_openpi_sft_config(cfg, world_size, data_paths)
+        original = data_loader.create_data_loader(
+            base, framework="pytorch", shuffle=True
+        )
+
+    config = build_official_openpi_sft_config(cfg, world_size, dagger.path)
+    data = config.data.create(config.assets_dirs, config.model)
+    raw = data_loader.create_torch_dataset(
+        data, config.model.action_horizon, config.model
+    )
+    if dagger.mask_padding:
+        if data.norm_stats is None:
+            raise ValueError("Correction training requires normalization statistics")
+        transform = transforms.compose(
+            [
+                *data.repack_transforms.inputs,
+                *data.data_transforms.inputs,
+                transforms.Normalize(
+                    data.norm_stats, use_quantiles=data.use_quantile_norm
+                ),
+                *data.model_transforms.inputs,
+            ]
+        )
+        dataset = data_loader.TransformedDataset(raw, [_CorrectionTransform(transform)])
+    else:
+        dataset = data_loader.transform_dataset(raw, data)
+    sampler = None
+    if world_size > 1:
+        sampler = DistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            seed=config.seed + 1,
+            drop_last=True,
+        )
+    batches = data_loader.TorchDataLoader(
+        dataset,
+        local_batch_size=micro,
+        sampler=sampler,
+        shuffle=True,
+        num_workers=config.num_workers,
+        seed=config.seed + 1,
+        framework="pytorch",
+    )
+    return _CorrectionLoader(batches, original), data

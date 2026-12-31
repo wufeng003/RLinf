@@ -827,7 +827,10 @@ class Pi0(model.BaseModel):
         )
 
     def _reduce_sft_loss(
-        self, per_element_loss: torch.Tensor, use_action_chunk_loss: bool
+        self,
+        per_element_loss: torch.Tensor,
+        use_action_chunk_loss: bool,
+        actions_is_pad: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Mean flow-matching MSE, optionally restricted to the env action chunk.
 
@@ -847,6 +850,15 @@ class Pi0(model.BaseModel):
                 else per_element_loss.shape[-1]
             )
             per_element_loss = per_element_loss[:, :horizon, :env_dim]
+        if actions_is_pad is not None:
+            if actions_is_pad.shape != per_element_loss.shape[:2]:
+                raise ValueError(
+                    f"Expected padding shape {per_element_loss.shape[:2]}, got {actions_is_pad.shape}"
+                )
+            valid = ~actions_is_pad.to(device=per_element_loss.device, dtype=torch.bool)
+            step_loss = per_element_loss.mean(dim=-1).masked_fill(~valid, 0)
+            # Give each sampled window equal weight regardless of its valid length.
+            return (step_loss.sum(dim=1) / valid.sum(dim=1).clamp_min(1)).mean()
         return per_element_loss.mean()
 
     def _sft_forward_with_rlt_prefix(
@@ -905,17 +917,22 @@ class Pi0(model.BaseModel):
     ) -> torch.Tensor | dict[str, torch.Tensor]:
         """Flow-matching SFT loss. Shared by SFT, DAgger, and PPO co-train."""
         del kwargs
+        padding = data.get("actions_is_pad") if isinstance(data, dict) else None
         observation, actions = self._unpack_sft_batch(data)
         observation = self._observation_to_device(observation)
         actions = self._actions_to_device(actions)
         if not self.rlt_cfg.use_rlt:
             per_element_loss = self.compute_loss(observation, actions, train=True)
-            return self._reduce_sft_loss(per_element_loss, use_action_chunk_loss)
+            return self._reduce_sft_loss(
+                per_element_loss, use_action_chunk_loss, padding
+            )
 
         per_element_loss, prefix_output, prefix_mask = (
             self._sft_forward_with_rlt_prefix(observation, actions)
         )
-        vla_loss = self._reduce_sft_loss(per_element_loss, use_action_chunk_loss)
+        vla_loss = self._reduce_sft_loss(
+            per_element_loss, use_action_chunk_loss, padding
+        )
         rlt_loss, _ = self._rlt_forward(prefix_output, prefix_mask)
         return {
             "loss": rlt_loss + self.rlt_cfg.rlt_alpha * vla_loss,
