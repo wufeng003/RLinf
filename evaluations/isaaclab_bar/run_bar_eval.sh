@@ -53,7 +53,7 @@ for key in OPENPI_ROOT RLINF_VENV BAR_ISAAC_ROOT BAR_ISAAC_PYTHON ISAAC_ASSET_RO
 done
 systemd-run --user "${env_args[@]}" --unit="${job##*/}" --property="WorkingDirectory=$PWD" \
     --setenv="CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}" --setenv="RAY_memory_usage_threshold=${RAY_memory_usage_threshold:-0.99}" \
-    --setenv="SAVE_ATTENTION=${SAVE_ATTENTION:-true}" --setenv="EVAL_ROOT=${EVAL_ROOT:-/model/eval_results/rlinf_eval}" \
+    --setenv="SAVE_ATTENTION=${SAVE_ATTENTION:-false}" --setenv="EVAL_ROOT=${EVAL_ROOT:-/model/eval_results/rlinf_eval}" \
     --property="StandardOutput=append:$job/run.log" --property="StandardError=append:$job/run.log" \
     /bin/bash ./run_bar_rtc.sh "${args[@]}"
 echo "运行日志 $job/run.log"

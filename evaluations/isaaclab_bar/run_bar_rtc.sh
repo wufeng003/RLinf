@@ -29,5 +29,5 @@ for arg in "$@"; do
 done
 python -u -c 'from bar100_rtc import main; main()' --config-path "$EMBODIED_PATH/config" \
   --config-name isaaclab_bar_rtc_openpi_pi05 "runner.logger.log_path=$run_dir" \
-  "+runner.bar_output_root=\"$output_root\"" "+runner.bar_attention=${SAVE_ATTENTION:-true}" \
+  "+runner.bar_output_root=\"$output_root\"" "+runner.bar_attention=${SAVE_ATTENTION:-false}" \
   env.eval.init_params.id=Bar-Isolated "$@" 2>&1 | tee "$run_dir/eval.log"
