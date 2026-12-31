@@ -122,6 +122,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "action_expert_ffn_alpha",
         "action_expert_alpha_follows_rank",
         "train_lora_only",
+        "train_lora_and_vision_only",
     ):
         if key in model_cfg:
             pi0_kwargs[key] = model_cfg[key]

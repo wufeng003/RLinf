@@ -100,6 +100,7 @@ actor:
       discrete_state_input: true
       # Disable both random geometry and color jitter on the stereo pair.
       image_augmentation: false
+      train_lora_and_vision_only: false
       embed_dtype: bf16
       torch_compile: false
       compile_sft_blocks: false  # Compile Gemma and SigLIP blocks independently of kernel compilation.

@@ -119,3 +119,28 @@ def test_bar_sft_and_correction_presets(monkeypatch):
         )
         assert custom.actor.optim.lr == 1e-6
         assert not custom.data.dagger.mask_padding
+
+
+def test_lora_and_vision_scope():
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    cfg = Pi0Config(
+        pi05=True,
+        paligemma_variant="gemma_2b_lora",
+        action_expert_variant="gemma_300m_lora",
+        action_expert_attn_rank=32,
+        action_expert_ffn_rank=32,
+        action_expert_alpha_follows_rank=True,
+        train_lora_and_vision_only=True,
+    )
+    with torch.device("meta"):
+        model = Pi0(cfg)
+    names = {name for name, param in model.named_parameters() if param.requires_grad}
+    assert any(name.startswith("img.") for name in names)
+    assert any("lora_" in name for name in names)
+    assert names == {
+        name
+        for name, _ in model.named_parameters()
+        if name.startswith("img.") or "lora_" in name
+    }

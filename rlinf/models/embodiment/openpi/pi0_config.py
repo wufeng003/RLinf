@@ -53,6 +53,7 @@ class Pi0Config:
     action_expert_ffn_alpha: float | None = None
     action_expert_alpha_follows_rank: bool = False
     train_lora_only: bool = False
+    train_lora_and_vision_only: bool = False
 
     @property
     def uses_native_lora(self) -> bool:
@@ -60,6 +61,12 @@ class Pi0Config:
         return "lora" in self.paligemma_variant or "lora" in self.action_expert_variant
 
     def __post_init__(self):
+        if self.train_lora_and_vision_only and (
+            self.train_lora_only or not self.uses_native_lora
+        ):
+            raise ValueError(
+                "train_lora_and_vision_only requires native LoRA and train_lora_only=False"
+            )
         if self.train_lora_only and not self.uses_native_lora:
             raise ValueError("train_lora_only=True requires a LoRA Gemma variant")
         ranks = (self.action_expert_attn_rank, self.action_expert_ffn_rank)

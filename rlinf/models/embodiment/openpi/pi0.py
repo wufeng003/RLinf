@@ -183,7 +183,11 @@ class Pi0(model.BaseModel):
 
         self._init_weights()
         if config.uses_native_lora:
-            self._freeze_native_lora_base(config.train_lora_only)
+            self._freeze_native_lora_base(
+                config.train_lora_only or config.train_lora_and_vision_only
+            )
+            if config.train_lora_and_vision_only:
+                self.img.requires_grad_(True)
         self._init_rlinf_runtime(
             num_steps=num_steps,
             action_env_dim=action_env_dim,
